@@ -2,11 +2,13 @@
 
 <img src="assets/yaqmc-logo.png" alt="YAQMC-Android 图标" width="96" align="right">
 
-**轻量版 QQ 音乐，专注日常听歌。**
+**基于 [YAQMC/YAQMC-Android](https://github.com/YAQMC/YAQMC-Android) 为荣耀手机改的适配版本。**
 
-YAQMC-Android 是 [YAQMC](https://github.com/YAQMC/YAQMC) 的原生 Android 客户端，使用 Kotlin / Jetpack Compose 构建界面，并复用共享 Rust Core 处理账号、目录、播放与歌词等服务。
+本仓库在原版 YAQMC-Android（[YAQMC](https://github.com/YAQMC/YAQMC) 原生 Android 客户端，Kotlin / Jetpack Compose + 共享 Rust Core）基础上，主要面向荣耀手机（MagicOS）做了适配与调整：
 
-继续使用自己的 QQ 音乐账号、会员曲库和歌单，在简洁的 Android 界面里浏览、播放和看歌词。
+- **荣耀手机歌词显示**：恢复灵动胶囊 / 媒体卡片 / 车机蓝牙标题歌词，并支持荣耀 MagicOS 11 官方锁屏歌词（`LYRICS_WHOLE`）。
+- **可调音频缓存上限**：支持在设置中调整音频缓存大小（256 MB ～ 4 GB / 不限）。
+- **独立自动更新与上游提醒**：应用内更新指向本仓库，同时在上游官方仓库发新版本时给出提醒。
 
 ## 主要功能
 
