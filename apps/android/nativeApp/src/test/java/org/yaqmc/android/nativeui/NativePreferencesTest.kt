@@ -20,6 +20,21 @@ class NativePreferencesTest {
         assertFalse(NativePreferenceStore(storage).state.value.allowConcurrentPlayback)
     }
 
+    @Test fun sessionLyricsDefaultsOffAndSurvivesRestartWithoutChangingOtherSettings() {
+        val storage = MemoryPreferences(mutableMapOf("theme" to "dark", "future-setting" to "keep"))
+        val store = NativePreferenceStore(storage)
+        assertFalse(store.state.value.sessionLyricsEnabled)
+        store.setSessionLyricsEnabled(true)
+        store.setLanguage("zh-CN")
+        val restart = NativePreferenceStore(storage)
+        assertTrue(restart.state.value.sessionLyricsEnabled)
+        assertEquals("dark", restart.state.value.theme)
+        assertEquals("zh-CN", restart.state.value.language)
+        assertEquals("keep", storage.getString("future-setting", null))
+        restart.setSessionLyricsEnabled(false)
+        assertFalse(NativePreferenceStore(storage).state.value.sessionLyricsEnabled)
+    }
+
 
     @Test fun presetChangesSurviveRestartWithoutTouchingLyricsOrOtherPreferences() {
         val storage = MemoryPreferences(mutableMapOf("theme" to "dark", "language" to "zh-CN", "future-setting" to "keep"))

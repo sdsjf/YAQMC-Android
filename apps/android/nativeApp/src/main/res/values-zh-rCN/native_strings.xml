@@ -536,6 +536,8 @@
     <string name="native_collapse">收起</string>
     <string name="native_lyricon_output">状态栏歌词（词幕）</string>
     <string name="native_lyricon_output_summary">通过词幕（Lyricon）在状态栏显示歌词</string>
+    <string name="native_session_lyrics">灵动胶囊 / 车载蓝牙歌词</string>
+    <string name="native_session_lyrics_summary">把媒体标题替换为当前歌词行（歌名移到第二行），供荣耀灵动胶囊、媒体卡片和车机蓝牙显示</string>
     <string name="native_device_playback">跨设备续播（实验性）</string>
     <string name="native_device_playback_login">登录 QQ 音乐后可尝试跨设备续播</string>
     <string name="native_device_playback_notice">读取同一 QQ 音乐账号另一端的近期播放快照。确认后替换本机队列并上报播放状态，尝试接管；原设备能否自动暂停尚未验证。</string>

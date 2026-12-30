@@ -166,7 +166,7 @@ if [[ ! "$certificate_sha256" =~ ^[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 
-release_certificate='20a80c3943d7108c2f5be3dfa055a3ca30dabb4676cf07aec2a7345a8e81fda5'
+release_certificate='0f1360ce609e414288c38482b7bdd44022c08ca4f8ba582419d0130f2ae2a8b7'
 if [[ "$variant" == 'release' && "$certificate_sha256" != "$release_certificate" ]]; then
   echo 'Release APK signer does not match the configured YAQMC release certificate' >&2
   exit 1

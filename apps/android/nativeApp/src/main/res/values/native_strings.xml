@@ -536,6 +536,8 @@
     <string name="native_collapse">Collapse</string>
     <string name="native_lyricon_output">Status bar lyrics (Lyricon)</string>
     <string name="native_lyricon_output_summary">Share lyrics with the Lyricon status bar lyrics module</string>
+    <string name="native_session_lyrics">Capsule / car Bluetooth lyrics</string>
+    <string name="native_session_lyrics_summary">Replace the media title with the current lyric line (song moves to the second line) for system capsules, media cards and car Bluetooth</string>
     <string name="native_device_playback">Cross-device resume (experimental)</string>
     <string name="native_device_playback_login">Sign in to QQ Music to try cross-device resume</string>
     <string name="native_device_playback_notice">Reads the recent playback snapshot from another client signed in to the same QQ Music account. Confirming replaces the local queue and reports playback state to try taking over; whether the other device pauses automatically is unverified.</string>

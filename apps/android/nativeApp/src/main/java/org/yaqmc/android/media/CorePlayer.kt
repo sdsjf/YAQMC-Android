@@ -45,6 +45,8 @@ class CorePlayer(
     @Volatile private var playerError: PlaybackException? = null
     @Volatile private var playWhenReadyReason = Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
     @Volatile private var systemPause = false
+    /** Opt-in lyric projection for the current item (capsule / car title, Honor lock screen). */
+    @Volatile private var sessionLyric: SessionLyric? = null
     private var resourcesHeld = false
     private val handler = Handler(looper)
 
@@ -75,7 +77,7 @@ class CorePlayer(
                     Player.COMMAND_SET_VOLUME,
                 ).build(),
             )
-            .setPlaylist(currentPlaylist)
+            .setPlaylist(withSessionLyric(currentPlaylist, normalizedIndex, sessionLyric))
             .setPlaybackState(projection.phase.toMedia3State())
             .setPlayWhenReady(projection.playWhenReady, playWhenReadyReason)
             .setIsLoading(projection.loading)
@@ -143,6 +145,13 @@ class CorePlayer(
     }
 
     fun hasPlaybackIntent(): Boolean = projection.playWhenReady
+
+    /** Called on the application looper by [SessionLyricsOutput]; `null` restores canonical metadata. */
+    internal fun setSessionLyric(value: SessionLyric?) {
+        if (sessionLyric == value) return
+        sessionLyric = value
+        invalidateState()
+    }
 
     override fun handleSeek(
         mediaItemIndex: Int,

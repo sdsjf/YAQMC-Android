@@ -80,6 +80,9 @@ internal fun Settings(model: NativeViewModel) {
                 NativeSwitchRow(stringResource(R.string.native_lyricon_output), stringResource(R.string.native_lyricon_output_summary),
                     preferences.lyriconEnabled, model::setLyriconEnabled, tag = "settings-lyricon-output")
                 NativeSettingsDivider()
+                NativeSwitchRow(stringResource(R.string.native_session_lyrics), stringResource(R.string.native_session_lyrics_summary),
+                    preferences.sessionLyricsEnabled, model::setSessionLyricsEnabled, tag = "settings-session-lyrics")
+                NativeSettingsDivider()
                 NativeSettingRow(stringResource(R.string.native_lyric_settings), tag = "settings-lyrics") { model.navigate(NativeRoute("lyric-settings")) }
             }
         }

@@ -37,11 +37,16 @@ class PlaybackService : MediaSessionService() {
     private lateinit var preferences: SharedPreferences
     private var stopModeMonitoring: (() -> Unit)? = null
     private var lyricon: LyriconOutput? = null
+    private var sessionLyrics: SessionLyricsOutput? = null
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             NativePreferenceStore.ALLOW_CONCURRENT_PLAYBACK -> handler.post { updateConcurrentPlayback() }
             NativePreferenceStore.LYRICON_ENABLED -> handler.post { updateLyricon() }
-            "lyrics" -> handler.post { lyricon?.onLyricPreferencesChanged() }
+            NativePreferenceStore.SESSION_LYRICS_ENABLED -> handler.post { sessionLyrics?.refreshSettings() }
+            "lyrics" -> handler.post {
+                lyricon?.onLyricPreferencesChanged()
+                sessionLyrics?.onLyricPreferencesChanged()
+            }
         }
     }
     private val callPoll = object : Runnable {
@@ -107,6 +112,8 @@ class PlaybackService : MediaSessionService() {
         }
         // The UI invokes Core directly, so no service controller binds to register this session.
         session = sessionBuilder.build().also(::addSession)
+        sessionLyrics = SessionLyricsOutput(this, preferences) { lyric -> player?.setSessionLyric(lyric) }
+            .also { it.refreshSettings() }
         ContextCompat.registerReceiver(
             this,
             noisyReceiver,
@@ -127,6 +134,8 @@ class PlaybackService : MediaSessionService() {
         shuttingDown = true
         lyricon?.release()
         lyricon = null
+        sessionLyrics?.release()
+        sessionLyrics = null
         preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
         stopCallMonitoring()
         if (active === this) active = null

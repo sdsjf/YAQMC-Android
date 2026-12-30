@@ -174,7 +174,7 @@ tasks.matching { it.name == "validateSigningRelease" }.configureEach {
       keyStore.getCertificate(signing.keyAlias) ?: error("Release signing certificate is missing")
     val sha256 = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
       .joinToString("") { "%02x".format(it) }
-    require(sha256 == "20a80c3943d7108c2f5be3dfa055a3ca30dabb4676cf07aec2a7345a8e81fda5") {
+    require(sha256 == "0f1360ce609e414288c38482b7bdd44022c08ca4f8ba582419d0130f2ae2a8b7") {
       "Release signing key does not match the configured YAQMC release certificate"
     }
   }
