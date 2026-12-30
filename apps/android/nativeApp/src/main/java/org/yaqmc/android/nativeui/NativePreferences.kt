@@ -15,6 +15,7 @@ internal data class NativePreferences(
     val allowConcurrentPlayback: Boolean = false,
     val lyriconEnabled: Boolean = false,
     val sessionLyricsEnabled: Boolean = false,
+    val dismissedUpstreamVersion: String = "",
 ) {
     fun isDark(systemDark: Boolean): Boolean = when (theme) {
         "light" -> false
@@ -48,6 +49,7 @@ internal class NativePreferenceStore(private val storage: SharedPreferences) {
         allowConcurrentPlayback = readAllowConcurrentPlayback(storage),
         lyriconEnabled = readLyriconEnabled(storage),
         sessionLyricsEnabled = readSessionLyricsEnabled(storage),
+        dismissedUpstreamVersion = readDismissedUpstreamVersion(storage),
     ))
     val state = _state.asStateFlow()
 
@@ -64,6 +66,12 @@ internal class NativePreferenceStore(private val storage: SharedPreferences) {
     fun setSessionLyricsEnabled(value: Boolean) {
         storage.edit { putBoolean(SESSION_LYRICS_ENABLED, value) }
         _state.value = _state.value.copy(sessionLyricsEnabled = value)
+    }
+
+    fun setDismissedUpstreamVersion(value: String) {
+        val normalized = value.trim()
+        storage.edit { putString(DISMISSED_UPSTREAM_VERSION, normalized) }
+        _state.value = _state.value.copy(dismissedUpstreamVersion = normalized)
     }
 
     fun setTheme(value: String) {
@@ -102,6 +110,7 @@ internal class NativePreferenceStore(private val storage: SharedPreferences) {
         const val ALLOW_CONCURRENT_PLAYBACK = "allow-concurrent-playback"
         const val LYRICON_ENABLED = "lyricon-enabled"
         const val SESSION_LYRICS_ENABLED = "session-lyrics-enabled"
+        const val DISMISSED_UPSTREAM_VERSION = "dismissed-upstream-version"
         fun readAllowConcurrentPlayback(storage: SharedPreferences): Boolean =
             try { storage.getBoolean(ALLOW_CONCURRENT_PLAYBACK, false) } catch (_: ClassCastException) { false }
 
@@ -110,6 +119,9 @@ internal class NativePreferenceStore(private val storage: SharedPreferences) {
 
         fun readSessionLyricsEnabled(storage: SharedPreferences): Boolean =
             try { storage.getBoolean(SESSION_LYRICS_ENABLED, false) } catch (_: ClassCastException) { false }
+
+        fun readDismissedUpstreamVersion(storage: SharedPreferences): String =
+            try { storage.getString(DISMISSED_UPSTREAM_VERSION, "") ?: "" } catch (_: ClassCastException) { "" }
 
         private fun normalizeTheme(value: String?) = value?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
         private fun normalizeLanguage(value: String?) = value?.takeIf { it in setOf("system", "zh-CN", "en-US") } ?: "system"

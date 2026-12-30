@@ -81,6 +81,7 @@ internal fun selectUpdate(
 
 internal class AndroidUpdateChecker(
     private val currentVersion: String,
+    private val repository: String = FORK_REPOSITORY,
 ) {
     fun check(): AndroidUpdateResult {
         val current = YaqmcVersion.parse(currentVersion)
@@ -96,7 +97,7 @@ internal class AndroidUpdateChecker(
     }
 
     private fun fetchReleases(): List<ReleaseCandidate> {
-        val connection = URL(RELEASES_API).openConnection() as HttpURLConnection
+        val connection = URL(releasesApi(repository)).openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "GET"
             connection.connectTimeout = 10_000
@@ -126,7 +127,7 @@ internal class AndroidUpdateChecker(
             val tag = release.optString("tag_name")
             val version = YaqmcVersion.parse(tag) ?: continue
             val prerelease = release.optBoolean("prerelease")
-            val releaseUrl = release.optString("html_url").takeIf(::isProjectReleaseUrl) ?: continue
+            val releaseUrl = release.optString("html_url").takeIf { isProjectReleaseUrl(it, repository) } ?: continue
             add(
                 ReleaseCandidate(
                     version = version,
@@ -140,18 +141,25 @@ internal class AndroidUpdateChecker(
     }
 
     companion object {
-        private const val RELEASES_API =
-            "https://api.github.com/repos/YAQMC/YAQMC-Android/releases?per_page=30&page=1"
+        const val FORK_REPOSITORY = "sdsjf/YAQMC-Android"
+        const val UPSTREAM_REPOSITORY = "YAQMC/YAQMC-Android"
+        const val UPSTREAM_BASE_VERSION = "0.2.1"
         private const val MAX_RESPONSE_CHARS = 2 * 1024 * 1024
         private const val MAX_NOTES_CHARS = 4_000
 
-        internal fun isProjectReleaseUrl(value: String): Boolean = runCatching {
+        private fun releasesApi(repository: String): String =
+            "https://api.github.com/repos/$repository/releases?per_page=30&page=1"
+
+        internal fun isProjectReleaseUrl(value: String, repository: String = FORK_REPOSITORY): Boolean = runCatching {
             val uri = URI(value)
             uri.scheme == "https" &&
                 uri.host.equals("github.com", ignoreCase = true) &&
                 uri.port == -1 &&
                 uri.userInfo == null &&
-                uri.path.startsWith("/YAQMC/YAQMC-Android/releases/")
+                uri.path.startsWith("/$repository/releases/")
         }.getOrDefault(false)
+
+        internal fun isUpstreamReleaseUrl(value: String): Boolean =
+            isProjectReleaseUrl(value, UPSTREAM_REPOSITORY)
     }
 }

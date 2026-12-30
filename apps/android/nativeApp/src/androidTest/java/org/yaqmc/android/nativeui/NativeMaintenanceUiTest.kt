@@ -407,14 +407,14 @@ class NativeMaintenanceUiTest {
         compose.waitUntil(5000) { model.updateState.value.error }
         compose.onNodeWithText("Could not check for updates. Please retry.").assertIsDisplayed()
         update = AndroidUpdateResult.Available(ReleaseCandidate(YaqmcVersion.parse("1.0.0")!!, "1.0.0", false,
-            "https://github.com/YAQMC/YAQMC-Android/releases/tag/v1.0.0", "Release notes"))
+            "https://github.com/sdsjf/YAQMC-Android/releases/tag/v1.0.0", "Release notes"))
         compose.onNodeWithText("Check for updates").performClick()
         compose.waitUntil(5000) { model.updateState.value.availableVersion == "1.0.0" }
         compose.onNodeWithText("View release on GitHub").performScrollTo().assertIsDisplayed()
         val unavailable = object : ContextWrapper(compose.activity) {
             override fun startActivity(intent: Intent) { throw android.content.ActivityNotFoundException() }
         }
-        compose.runOnIdle { model.openProjectLink(unavailable, "https://github.com/YAQMC/YAQMC-Android") }
+        compose.runOnIdle { model.openProjectLink(unavailable, "https://github.com/sdsjf/YAQMC-Android") }
         capture("pr9-about")
     }
 

@@ -61,4 +61,20 @@ class NativeMaintenanceModelsTest {
         assertEquals(0L, stats.totalBytes)
         assertEquals(0L, stats.mediaEntries)
     }
+
+    @Test fun cacheLimitOptionsAndUnlimitedLabelMatchExpectedSizes() {
+        assertEquals(
+            listOf(
+                256L * 1024 * 1024,
+                512L * 1024 * 1024,
+                1024L * 1024 * 1024,
+                2L * 1024 * 1024 * 1024,
+                4L * 1024 * 1024 * 1024,
+                0L,
+            ),
+            MEDIA_CACHE_LIMIT_OPTIONS,
+        )
+        assertEquals("Unlimited", readableCacheLimit(0L, "Unlimited"))
+        assertEquals(readableBytes(256L * 1024 * 1024), readableCacheLimit(256L * 1024 * 1024, "Unlimited"))
+    }
 }

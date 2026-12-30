@@ -7,11 +7,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AndroidUpdateCheckerTest {
-    private fun release(version: String, prerelease: Boolean = false) = ReleaseCandidate(
+    private fun release(version: String, prerelease: Boolean = false, repository: String = AndroidUpdateChecker.FORK_REPOSITORY) = ReleaseCandidate(
         version = requireNotNull(YaqmcVersion.parse(version)),
         versionName = version.removePrefix("v"),
         prerelease = prerelease,
-        releaseUrl = "https://github.com/YAQMC/YAQMC-Android/releases/tag/${version.removePrefix("v")}",
+        releaseUrl = "https://github.com/$repository/releases/tag/${version.removePrefix("v")}",
         notes = "notes",
     )
 
@@ -56,20 +56,47 @@ class AndroidUpdateCheckerTest {
     }
 
     @Test
-    fun `release links belong to this project and reject upstream or lookalike URLs`() {
+    fun `release links belong to this fork and reject upstream or lookalike URLs`() {
         assertTrue(AndroidUpdateChecker.isProjectReleaseUrl(
-            "https://github.com/YAQMC/YAQMC-Android/releases/tag/v0.1.6",
+            "https://github.com/sdsjf/YAQMC-Android/releases/tag/v0.2.3",
         ))
         listOf(
+            "https://github.com/YAQMC/YAQMC-Android/releases/tag/v0.2.2",
             "https://github.com/YAQMC/YAQMC/releases/tag/v1.0.0",
             "https://github.com/ltzu929/YAQMC/releases/tag/v1.0.0",
-            "https://github.com/YAQMC/YAQMC-Android-other/releases/tag/v1.0.0",
-            "https://github.com.evil.example/YAQMC/YAQMC-Android/releases/tag/v1.0.0",
-            "https://github.com@evil.example/YAQMC/YAQMC-Android/releases/tag/v1.0.0",
-            "https://user@github.com/YAQMC/YAQMC-Android/releases/tag/v1.0.0",
-            "https://github.com:443/YAQMC/YAQMC-Android/releases/tag/v1.0.0",
-            "http://github.com/YAQMC/YAQMC-Android/releases/tag/v1.0.0",
+            "https://github.com/sdsjf/YAQMC-Android-other/releases/tag/v1.0.0",
+            "https://github.com.evil.example/sdsjf/YAQMC-Android/releases/tag/v1.0.0",
+            "https://github.com@evil.example/sdsjf/YAQMC-Android/releases/tag/v1.0.0",
+            "https://user@github.com/sdsjf/YAQMC-Android/releases/tag/v1.0.0",
+            "https://github.com:443/sdsjf/YAQMC-Android/releases/tag/v1.0.0",
+            "http://github.com/sdsjf/YAQMC-Android/releases/tag/v1.0.0",
         ).forEach { assertFalse(AndroidUpdateChecker.isProjectReleaseUrl(it), it) }
+    }
+
+    @Test
+    fun `upstream release URL check accepts only official upstream and compares against base version`() {
+        assertTrue(AndroidUpdateChecker.isUpstreamReleaseUrl(
+            "https://github.com/YAQMC/YAQMC-Android/releases/tag/v0.2.2",
+        ))
+        assertFalse(AndroidUpdateChecker.isUpstreamReleaseUrl(
+            "https://github.com/sdsjf/YAQMC-Android/releases/tag/v0.2.3",
+        ))
+        assertFalse(AndroidUpdateChecker.isUpstreamReleaseUrl(
+            "https://github.com/YAQMC/YAQMC/releases/tag/v1.0.0",
+        ))
+
+        val base = requireNotNull(YaqmcVersion.parse(AndroidUpdateChecker.UPSTREAM_BASE_VERSION))
+        assertNull(selectUpdate(base, listOf(release("0.2.1", repository = AndroidUpdateChecker.UPSTREAM_REPOSITORY))))
+        assertEquals(
+            "0.2.2",
+            selectUpdate(
+                base,
+                listOf(
+                    release("0.2.1", repository = AndroidUpdateChecker.UPSTREAM_REPOSITORY),
+                    release("0.2.2", repository = AndroidUpdateChecker.UPSTREAM_REPOSITORY),
+                ),
+            )?.versionName,
+        )
     }
 
     @Test

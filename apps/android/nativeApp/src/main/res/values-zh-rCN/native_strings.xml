@@ -389,6 +389,10 @@
     <string name="native_cache_metadata">音乐资料：%1$d 项</string>
     <string name="native_cache_lyrics">歌词：%1$d 项</string>
     <string name="native_cache_limits">缓存上限：音频 %1$s · 封面 %2$s</string>
+    <string name="native_cache_unlimited">不限</string>
+    <string name="native_cache_media_limit_title">音频缓存上限</string>
+    <string name="native_cache_media_limit_hint">超过上限时会自动清理较早缓存的歌曲；调小后会立即清理超出部分。</string>
+    <string name="native_cache_limit_updated">音频缓存上限已更新</string>
     <string name="native_diag_title">诊断与反馈</string>
     <string name="native_diag_log_level">日志详细程度</string>
     <string name="native_diag_info">普通</string>
@@ -434,6 +438,13 @@
     <string name="native_update_latest">已是最新版本</string>
     <string name="native_update_check">检查更新</string>
     <string name="native_update_open_release">前往 GitHub 查看版本</string>
+    <string name="native_about_upstream_repository">上游官方仓库</string>
+    <string name="native_upstream_update_title">上游官方更新提醒</string>
+    <string name="native_upstream_update_available">官方上游已发布新版本：%1$s</string>
+    <string name="native_upstream_update_banner_title">上游官方已发布 %1$s</string>
+    <string name="native_upstream_update_hint">官方包签名与本版不同，不能直接覆盖安装；可查看更新内容后再决定是否同步。</string>
+    <string name="native_upstream_update_open">查看上游版本</string>
+    <string name="native_upstream_update_dismiss">忽略此版本</string>
     <string name="native_issue_bug">问题</string>
     <string name="native_issue_playback">播放</string>
     <string name="native_issue_provider">账号</string>

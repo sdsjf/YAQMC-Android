@@ -1,0 +1,69 @@
+[package]
+name = "yaqmc-core"
+version = "0.1.3"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.88"
+
+[features]
+default = ["plugins", "local-api", "protected-hls", "system-media"]
+plugins = ["dep:lofty", "dep:md-5", "dep:rsa", "dep:ring", "dep:semver", "dep:wasmtime", "dep:wasmtime-wasi"]
+local-api = []
+protected-hls = []
+system-media = ["dep:mpris-server", "dep:souvlaki", "dep:windows-sys"]
+test-support = ["dep:tempfile"]
+test-provider = ["test-support", "plugins", "local-api", "system-media"]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+futures-util = "0.3"
+keyring = "4.1.6"
+# 0.24 uses Take::seek unavailable on Rust 1.88; ogg_pager is also pinned to 0.7.1 in Cargo.lock.
+# Compressed ID3 frames can expand beyond the native reader's byte budget.
+lofty = { version = "=0.22.4", optional = true, default-features = false }
+md-5 = { version = "0.10", optional = true }
+rand = "0.9"
+rsa = { version = "0.10.0", optional = true, features = ["hazmat"] }
+ring = { version = "0.17", optional = true }
+semver = { version = "1", optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "query", "rustls", "stream", "system-proxy"] }
+rodio = { version = "0.22.2", default-features = false, features = ["flac", "mp3", "mp4", "playback", "tracing", "wav"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = { version = "3", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wasmtime = { version = "=36.0.20", optional = true, default-features = false, features = ["component-model", "cranelift", "runtime", "std", "wat"] }
+wasmtime-wasi = { version = "=36.0.20", optional = true, default-features = false }
+yaqmc-protocol = { git = "https://github.com/YAQMC/YAQMC.git", rev = "91cbe3e0fa2b8cd2b6024f1f5a5d4f357c5ef7e1" }
+yaqmc-provider-api = { git = "https://github.com/YAQMC/YAQMC.git", rev = "91cbe3e0fa2b8cd2b6024f1f5a5d4f357c5ef7e1" }
+yaqmc-provider-qqmusic = { git = "https://github.com/YAQMC/YAQMC.git", rev = "91cbe3e0fa2b8cd2b6024f1f5a5d4f357c5ef7e1" }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server = { version = "0.10.0", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+souvlaki = { version = "0.8.3", optional = true, default-features = false }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "test-util", "time"] }
+tower = { version = "0.5", features = ["util"] }
+wat = "1"
+
+[[bin]]
+name = "yaqmc-core"
+path = "src/bin/yaqmc-core.rs"

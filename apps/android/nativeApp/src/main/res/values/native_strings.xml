@@ -389,6 +389,10 @@
     <string name="native_cache_metadata">Music details: %1$d entries</string>
     <string name="native_cache_lyrics">Lyrics: %1$d entries</string>
     <string name="native_cache_limits">Limits: audio %1$s · artwork %2$s</string>
+    <string name="native_cache_unlimited">Unlimited</string>
+    <string name="native_cache_media_limit_title">Audio cache limit</string>
+    <string name="native_cache_media_limit_hint">Older cached songs are removed automatically when usage exceeds the limit.</string>
+    <string name="native_cache_limit_updated">Audio cache limit updated</string>
     <string name="native_diag_title">Diagnostics and support</string>
     <string name="native_diag_log_level">Log detail</string>
     <string name="native_diag_info">Normal</string>
@@ -434,6 +438,13 @@
     <string name="native_update_latest">Up to date</string>
     <string name="native_update_check">Check for updates</string>
     <string name="native_update_open_release">View release on GitHub</string>
+    <string name="native_about_upstream_repository">Official upstream repository</string>
+    <string name="native_upstream_update_title">Official upstream updates</string>
+    <string name="native_upstream_update_available">Official upstream released %1$s</string>
+    <string name="native_upstream_update_banner_title">Upstream released %1$s</string>
+    <string name="native_upstream_update_hint">Note: official APKs use a different signature and cannot overwrite this build.</string>
+    <string name="native_upstream_update_open">View upstream release</string>
+    <string name="native_upstream_update_dismiss">Dismiss</string>
     <string name="native_issue_bug">Bug</string>
     <string name="native_issue_playback">Playback</string>
     <string name="native_issue_provider">Account</string>

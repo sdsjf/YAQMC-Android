@@ -35,6 +35,17 @@ class NativePreferencesTest {
         assertFalse(NativePreferenceStore(storage).state.value.sessionLyricsEnabled)
     }
 
+    @Test fun dismissedUpstreamVersionDefaultsEmptyAndSurvivesRestart() {
+        val storage = MemoryPreferences(mutableMapOf("theme" to "dark", "future-setting" to "keep"))
+        val store = NativePreferenceStore(storage)
+        assertEquals("", store.state.value.dismissedUpstreamVersion)
+        store.setDismissedUpstreamVersion(" 0.2.2 ")
+        val restart = NativePreferenceStore(storage)
+        assertEquals("0.2.2", restart.state.value.dismissedUpstreamVersion)
+        assertEquals("dark", restart.state.value.theme)
+        assertEquals("keep", storage.getString("future-setting", null))
+    }
+
 
     @Test fun presetChangesSurviveRestartWithoutTouchingLyricsOrOtherPreferences() {
         val storage = MemoryPreferences(mutableMapOf("theme" to "dark", "language" to "zh-CN", "future-setting" to "keep"))

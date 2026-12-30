@@ -64,6 +64,8 @@ internal data class NativeUpdateState(
     val loading: Boolean = false, val checked: Boolean = false,
     val availableVersion: String = "", val releaseUrl: String = "",
     val notes: String = "", val error: Boolean = false,
+    val upstreamVersion: String = "", val upstreamUrl: String = "",
+    val upstreamNotes: String = "",
 )
 
 /** Only fixed HTTPS project links and the validated update-checker URL may be opened. */
@@ -234,13 +236,53 @@ internal fun NativeAbout(model: NativeViewModel) {
                 NativeSettingsDivider()
                 NativeSettingsBlock {
                     NativeTextButton(onClick = {
-                        model.openProjectLink(context, "https://github.com/YAQMC/YAQMC-Android")
+                        model.openProjectLink(context, "https://github.com/sdsjf/YAQMC-Android")
                     }) { Text(stringResource(R.string.native_about_repository)) }
+                    NativeTextButton(onClick = {
+                        model.openProjectLink(context, "https://github.com/YAQMC/YAQMC-Android")
+                    }) { Text(stringResource(R.string.native_about_upstream_repository)) }
+                }
+            }
+        }
+        if (update.upstreamVersion.isNotBlank() && update.upstreamUrl.isNotBlank()) {
+            item {
+                NativeSettingsGroup(stringResource(R.string.native_upstream_update_title)) {
+                    NativeSettingsBlock {
+                        Text(stringResource(R.string.native_upstream_update_available, update.upstreamVersion),
+                            modifier = Modifier.testTag("upstream-update-status"))
+                        Text(stringResource(R.string.native_upstream_update_hint),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        NativeOutlinedButton(onClick = { model.openProjectLink(context, update.upstreamUrl) }) {
+                            Text(stringResource(R.string.native_upstream_update_open))
+                        }
+                        if (update.upstreamNotes.isNotBlank()) Text(update.upstreamNotes,
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
     }
 
+}
+
+@Composable
+internal fun UpstreamUpdateBanner(
+    version: String,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    NativeTonalSurface(modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("upstream-update-banner")) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.native_upstream_update_banner_title, version), style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.native_upstream_update_hint),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                NativeOutlinedButton(onClick = onOpen) { Text(stringResource(R.string.native_upstream_update_open)) }
+                NativeTextButton(onClick = onDismiss) { Text(stringResource(R.string.native_upstream_update_dismiss)) }
+            }
+        }
+    }
 }
 
 

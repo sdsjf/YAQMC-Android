@@ -4025,7 +4025,7 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "yaqmc-android"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jni 0.22.4",
  "ndk-context",
@@ -4041,7 +4041,6 @@ dependencies = [
 [[package]]
 name = "yaqmc-core"
 version = "0.1.3"
-source = "git+https://github.com/YAQMC/YAQMC.git?rev=91cbe3e0fa2b8cd2b6024f1f5a5d4f357c5ef7e1#91cbe3e0fa2b8cd2b6024f1f5a5d4f357c5ef7e1"
 dependencies = [
  "async-trait",
  "axum",

@@ -100,6 +100,8 @@ private fun NativeShell(model: NativeViewModel, login: (String) -> Unit, share: 
     val pageRoute = if (route.kind == "queue") queueHost.value else route
     val selectedRoot by model.rootDestination.collectAsStateWithLifecycle()
     val message by model.message.collectAsStateWithLifecycle()
+    val update by model.updateState.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { model.checkUpstreamOnStartup() }
     val artwork by remember(model) { model.player.map { it.current?.artwork }.distinctUntilChanged() }.collectAsStateWithLifecycle(initialValue = null)
     var shareTrack by remember { mutableStateOf<Track?>(null) }
     val playerPager = rememberPagerState { 2 }
@@ -277,27 +279,40 @@ private fun NativeShell(model: NativeViewModel, login: (String) -> Unit, share: 
                 Box(Modifier.weight(1f).fillMaxHeight().then(entrance), contentAlignment = Alignment.TopCenter) {
                     val pageModifier = if (listeningPage) Modifier.fillMaxSize()
                         else Modifier.widthIn(max = contentMaxWidth).fillMaxWidth().fillMaxHeight()
-                    Box(pageModifier) {
-                        pageStates.SaveableStateProvider(pageKey) {
-                            when (destination.kind) {
-                                "library" -> Library(model)
-                                "account" -> Account(model, login)
-                                "settings" -> Settings(model)
-                                "comments" -> NativeComments(model, destination)
-                                "storage-settings" -> StorageSettings(model)
-                                "statistics" -> NativeStatistics(model)
-                                "diagnostics" -> NativeDiagnostics(model)
-                                "issue-report" -> NativeIssueReport(model)
-                                "about" -> NativeAbout(model)
-                                "lyric-settings" -> NativeLyricSettings(preferences.lyrics, model::setLyrics) { model.navigate(NativeRoute("lyric-presets")) }
-                                "lyric-presets" -> NativeLyricPresets(preferences.lyricPresets, model::setLyricPresets)
-                                "appearance-settings" -> NativeAppearanceSettings(preferences.appearance, dark, model::setAppearance,
-                                    { model.setAppearance(NativeAppearancePreferences()); model.setTheme("system") }, model::notify,
-                                    preferences.theme, model::setTheme)
-                                "player" -> NowPlaying(model, openShare, playerPager, playerPresetLayout, { playerPresetLayout = it }, sharedArtwork, movingCover)
-                                "mv" -> MvPage(model)
-                                else -> Catalog(model, destination, openShare, reportDrawn,
-                                    homeArtworkViewport = homeArtworkViewport?.takeIf { destination == pageRoute })
+                    Column(pageModifier) {
+                        if (browsingPage &&
+                            update.upstreamVersion.isNotBlank() &&
+                            update.upstreamUrl.isNotBlank() &&
+                            update.upstreamVersion != preferences.dismissedUpstreamVersion
+                        ) {
+                            UpstreamUpdateBanner(
+                                version = update.upstreamVersion,
+                                onOpen = { model.openProjectLink(context, update.upstreamUrl) },
+                                onDismiss = { model.dismissUpstreamUpdate(update.upstreamVersion) },
+                            )
+                        }
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            pageStates.SaveableStateProvider(pageKey) {
+                                when (destination.kind) {
+                                    "library" -> Library(model)
+                                    "account" -> Account(model, login)
+                                    "settings" -> Settings(model)
+                                    "comments" -> NativeComments(model, destination)
+                                    "storage-settings" -> StorageSettings(model)
+                                    "statistics" -> NativeStatistics(model)
+                                    "diagnostics" -> NativeDiagnostics(model)
+                                    "issue-report" -> NativeIssueReport(model)
+                                    "about" -> NativeAbout(model)
+                                    "lyric-settings" -> NativeLyricSettings(preferences.lyrics, model::setLyrics) { model.navigate(NativeRoute("lyric-presets")) }
+                                    "lyric-presets" -> NativeLyricPresets(preferences.lyricPresets, model::setLyricPresets)
+                                    "appearance-settings" -> NativeAppearanceSettings(preferences.appearance, dark, model::setAppearance,
+                                        { model.setAppearance(NativeAppearancePreferences()); model.setTheme("system") }, model::notify,
+                                        preferences.theme, model::setTheme)
+                                    "player" -> NowPlaying(model, openShare, playerPager, playerPresetLayout, { playerPresetLayout = it }, sharedArtwork, movingCover)
+                                    "mv" -> MvPage(model)
+                                    else -> Catalog(model, destination, openShare, reportDrawn,
+                                        homeArtworkViewport = homeArtworkViewport?.takeIf { destination == pageRoute })
+                                }
                             }
                         }
                     }

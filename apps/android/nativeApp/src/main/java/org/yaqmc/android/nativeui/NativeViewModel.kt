@@ -15,6 +15,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
@@ -63,8 +64,18 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         AndroidUpdateChecker(BuildConfig.VERSION_NAME.substringBefore("-native-")).check()
     },
     private val uploadDiagnostics: suspend (File, String, (Int) -> Unit) -> String = AndroidDiagnosticUploader()::submit,
+    private val checkUpstreamUpdate: () -> AndroidUpdateResult = { AndroidUpdateResult.NotAvailable },
 ) : AndroidViewModel(application), CoreManager.Callback {
-    constructor(application: Application) : this(application, NativeCore(application))
+    constructor(application: Application) : this(
+        application,
+        NativeCore(application),
+        checkUpstreamUpdate = {
+            AndroidUpdateChecker(
+                AndroidUpdateChecker.UPSTREAM_BASE_VERSION,
+                AndroidUpdateChecker.UPSTREAM_REPOSITORY,
+            ).check()
+        },
+    )
     private val _route = MutableStateFlow(NativeRoute())
     val route = _route.asStateFlow()
     private val _selectedRoot = MutableStateFlow("home")
@@ -112,6 +123,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     private var diagnosticUploadAttempt: DiagnosticUploadAttempt? = null
     private val _updateState = MutableStateFlow(NativeUpdateState())
     val updateState = _updateState.asStateFlow()
+    private var startupUpstreamChecked = false
     private val _issueState = MutableStateFlow(NativeIssueState())
     val issueState = _issueState.asStateFlow()
     private var statisticsJob: Job? = null
@@ -1360,20 +1372,61 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         }
     }
 
-    fun checkForUpdates() {
-        if (_updateState.value.loading) return
-        _updateState.value = NativeUpdateState(loading = true)
-        action {
-            val result = withContext(Dispatchers.IO) { checkUpdate() }
-            _updateState.value = when (result) {
-                is AndroidUpdateResult.Available -> NativeUpdateState(
-                    checked = true, availableVersion = result.release.versionName,
-                    releaseUrl = result.release.releaseUrl, notes = result.release.notes)
-                AndroidUpdateResult.NotAvailable -> NativeUpdateState(checked = true)
-                is AndroidUpdateResult.Error -> NativeUpdateState(checked = true, error = true)
+    fun checkUpstreamOnStartup() {
+        if (startupUpstreamChecked) return
+        startupUpstreamChecked = true
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { checkUpstreamUpdate() }.getOrDefault(AndroidUpdateResult.NotAvailable)
+            }
+            if (result is AndroidUpdateResult.Available) {
+                _updateState.update {
+                    it.copy(
+                        upstreamVersion = result.release.versionName,
+                        upstreamUrl = result.release.releaseUrl,
+                        upstreamNotes = result.release.notes,
+                    )
+                }
             }
         }
     }
+
+    fun checkForUpdates() {
+        if (_updateState.value.loading) return
+        val previous = _updateState.value
+        _updateState.value = NativeUpdateState(
+            loading = true,
+            upstreamVersion = previous.upstreamVersion,
+            upstreamUrl = previous.upstreamUrl,
+            upstreamNotes = previous.upstreamNotes,
+        )
+        action {
+            val (result, upstream) = withContext(Dispatchers.IO) {
+                val forkDeferred = async { checkUpdate() }
+                val upstreamDeferred = async {
+                    runCatching { checkUpstreamUpdate() }.getOrDefault(AndroidUpdateResult.NotAvailable)
+                }
+                forkDeferred.await() to upstreamDeferred.await()
+            }
+            val upstreamVersion = if (upstream is AndroidUpdateResult.Available) upstream.release.versionName else previous.upstreamVersion
+            val upstreamUrl = if (upstream is AndroidUpdateResult.Available) upstream.release.releaseUrl else previous.upstreamUrl
+            val upstreamNotes = if (upstream is AndroidUpdateResult.Available) upstream.release.notes else previous.upstreamNotes
+            _updateState.value = when (result) {
+                is AndroidUpdateResult.Available -> NativeUpdateState(
+                    checked = true, availableVersion = result.release.versionName,
+                    releaseUrl = result.release.releaseUrl, notes = result.release.notes,
+                    upstreamVersion = upstreamVersion, upstreamUrl = upstreamUrl, upstreamNotes = upstreamNotes)
+                AndroidUpdateResult.NotAvailable -> NativeUpdateState(
+                    checked = true,
+                    upstreamVersion = upstreamVersion, upstreamUrl = upstreamUrl, upstreamNotes = upstreamNotes)
+                is AndroidUpdateResult.Error -> NativeUpdateState(
+                    checked = true, error = true,
+                    upstreamVersion = upstreamVersion, upstreamUrl = upstreamUrl, upstreamNotes = upstreamNotes)
+            }
+        }
+    }
+
+    fun dismissUpstreamUpdate(version: String) = preferenceStore.setDismissedUpstreamVersion(version)
 
     fun openProjectLink(context: Context, url: String) = action {
         try { openProjectUrl(context, url) }
@@ -1500,6 +1553,25 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
             try {
                 _cache.value = NativeCacheStats.parse(core.objectResult(if (clear) "app_clear_cache" else "app_cache_stats"))
                 if (clear) _message.value = NativeText(R.string.native_cache_cleared)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                _cacheError.value = true
+                _message.value = errorText(error, R.string.native_action_failed)
+            }
+            finally { _cacheBusy.value = false }
+        }
+    }
+
+    fun setMediaCacheLimit(limitBytes: Long) {
+        if (_cacheBusy.value) return
+        _cacheBusy.value = true
+        _cacheError.value = false
+        viewModelScope.launch {
+            try {
+                _cache.value = NativeCacheStats.parse(
+                    core.objectResult("app_set_cache_limit", JSONObject().put("mediaLimitBytes", limitBytes)),
+                )
+                _message.value = NativeText(R.string.native_cache_limit_updated)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 _cacheError.value = true

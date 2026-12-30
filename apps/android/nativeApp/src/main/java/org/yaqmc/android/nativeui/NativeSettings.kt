@@ -217,7 +217,9 @@ internal fun StorageSettings(model: NativeViewModel) {
                 NativeSettingsGroup {
                     NativeSettingsBlock {
                         Text(stringResource(R.string.native_cache_total, readableBytes(details.totalBytes)), style = MaterialTheme.typography.headlineSmall)
-                        Text(stringResource(R.string.native_cache_limits, readableBytes(details.mediaLimitBytes), readableBytes(details.artworkLimitBytes)),
+                        Text(stringResource(R.string.native_cache_limits,
+                            readableCacheLimit(details.mediaLimitBytes, stringResource(R.string.native_cache_unlimited)),
+                            readableBytes(details.artworkLimitBytes)),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     NativeSettingsDivider()
@@ -228,6 +230,25 @@ internal fun StorageSettings(model: NativeViewModel) {
                     NativeTextRow(stringResource(R.string.native_cache_metadata, details.metadataEntries))
                     NativeSettingsDivider()
                     NativeTextRow(stringResource(R.string.native_cache_lyrics, details.lyricEntries))
+                }
+            }
+            item {
+                val unlimitedLabel = stringResource(R.string.native_cache_unlimited)
+                NativeSettingsGroup(stringResource(R.string.native_cache_media_limit_title)) {
+                    NativeSettingsBlock {
+                        Text(stringResource(R.string.native_cache_media_limit_hint),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            MEDIA_CACHE_LIMIT_OPTIONS.forEach { option ->
+                                NativeToggleButton(
+                                    checked = details.mediaLimitBytes == option,
+                                    onCheckedChange = { if (details.mediaLimitBytes != option) model.setMediaCacheLimit(option) },
+                                    enabled = !busy,
+                                    modifier = Modifier.testTag("cache-limit-$option"),
+                                ) { Text(readableCacheLimit(option, unlimitedLabel)) }
+                            }
+                        }
+                    }
                 }
             }
         }

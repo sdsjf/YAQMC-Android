@@ -21,3 +21,15 @@ internal data class NativeCacheStats(
         }
     }
 }
+
+internal val MEDIA_CACHE_LIMIT_OPTIONS: List<Long> = listOf(
+    256L * 1024 * 1024,
+    512L * 1024 * 1024,
+    1024L * 1024 * 1024,
+    2L * 1024 * 1024 * 1024,
+    4L * 1024 * 1024 * 1024,
+    0L,
+)
+
+internal fun readableCacheLimit(bytes: Long, unlimitedLabel: String): String =
+    if (bytes == 0L) unlimitedLabel else readableBytes(bytes)
