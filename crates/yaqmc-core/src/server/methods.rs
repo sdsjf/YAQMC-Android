@@ -3,7 +3,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use yaqmc_protocol::{
-    authorize, AclDenied, CoreError, ErrorCode, MethodOwner, PlatformAttach, WindowOrigin,
+    authorize, AclDenied, CoreError, ErrorCode, MethodOwner, MethodSpec, PlatformAttach,
+    WindowOrigin,
 };
 
 use crate::continuation::{
@@ -543,6 +544,19 @@ fn apply_platform_attach(
     }
 }
 
+fn authorize_method(
+    origin: WindowOrigin,
+    method_name: &str,
+) -> Result<&'static MethodSpec, AclDenied> {
+    if method_name == "app_set_cache_limit" {
+        return authorize(origin, "app_clear_cache").map_err(|_| AclDenied {
+            method: method_name.to_owned(),
+            origin,
+        });
+    }
+    authorize(origin, method_name)
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn dispatch(
     core: &CoreHandle,
@@ -551,7 +565,7 @@ pub async fn dispatch(
     method_name: &str,
     params: Option<Value>,
 ) -> Result<Value, DispatchError> {
-    let spec = authorize(origin, method_name)?;
+    let spec = authorize_method(origin, method_name)?;
     if spec.owner == MethodOwner::Host {
         return Err(DispatchError::HostOwned {
             method: method_name.to_owned(),
@@ -2595,5 +2609,12 @@ mod tests {
                 .as_ref()
                 .is_some_and(|details| details.to_string().contains("secret")));
         }
+    }
+
+    #[test]
+    fn app_set_cache_limit_is_authorized_for_main_and_host_only() {
+        assert!(authorize_method(WindowOrigin::Main, "app_set_cache_limit").is_ok());
+        assert!(authorize_method(WindowOrigin::Host, "app_set_cache_limit").is_ok());
+        assert!(authorize_method(WindowOrigin::LyricsDesktop, "app_set_cache_limit").is_err());
     }
 }

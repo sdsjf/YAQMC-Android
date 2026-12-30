@@ -1720,4 +1720,121 @@ mod tests {
         retire_stream(first);
         retire_stream(second);
     }
+
+    #[test]
+    fn app_set_cache_limit_dispatches_and_persists_through_core_protocol() {
+        use yaqmc_core::server::{dispatch, DispatchError, NoopHost};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "yaqmc-cache-limit-test-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let creds_dir = root.join("creds");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let host = NoopHost {
+            download_dir: root.join("downloads"),
+        };
+
+        let boot_core = || {
+            let credentials: Arc<dyn CredentialStore> = Arc::new(
+                yaqmc_core::credentials::FileCredentialStore::open(&creds_dir)
+                    .expect("credential store"),
+            );
+            let audio: Arc<dyn AudioEngine> = Arc::new(yaqmc_core::audio::UnavailableAudioEngine);
+            let config = CoreConfig {
+                paths: CorePaths {
+                    local_api_config_path: data_dir.join("local-api.json"),
+                    log_dir: data_dir.join("logs"),
+                    data_dir: data_dir.clone(),
+                    cache_dir: cache_dir.clone(),
+                },
+                release_channel: "android".to_owned(),
+                build_commit: "test".to_owned(),
+            };
+            bootstrap_for_app(
+                config,
+                CoreBootstrapInputs {
+                    credentials,
+                    audio,
+                    runtime: runtime.handle().clone(),
+                    windows_hwnd: None,
+                    windows_start_error: None,
+                    plugin_fallback_dir: data_dir.join("plugins"),
+                    log_fallback_dir: data_dir.join("logs"),
+                },
+                env!("CARGO_PKG_VERSION"),
+            )
+            .expect("bootstrap core")
+        };
+
+        let core = boot_core();
+        runtime.block_on(async {
+            let stats = dispatch(&core, &host, WindowOrigin::Main, "app_cache_stats", None)
+                .await
+                .expect("app_cache_stats");
+            assert_eq!(stats["mediaLimitBytes"], 256 * 1024 * 1024);
+
+            for limit in [1024_u64 * 1024 * 1024, 4_u64 * 1024 * 1024 * 1024, 0_u64] {
+                let updated = dispatch(
+                    &core,
+                    &host,
+                    WindowOrigin::Main,
+                    "app_set_cache_limit",
+                    Some(json!({ "mediaLimitBytes": limit })),
+                )
+                .await
+                .expect("app_set_cache_limit");
+                assert_eq!(updated["mediaLimitBytes"], limit);
+            }
+
+            let invalid = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "app_set_cache_limit",
+                Some(json!({ "mediaLimitBytes": 1024_u64 })),
+            )
+            .await;
+            assert!(matches!(invalid, Err(DispatchError::Command { .. })));
+
+            let denied = dispatch(
+                &core,
+                &host,
+                WindowOrigin::LyricsDesktop,
+                "app_set_cache_limit",
+                Some(json!({ "mediaLimitBytes": 0_u64 })),
+            )
+            .await;
+            assert!(matches!(denied, Err(DispatchError::Denied(_))));
+        });
+        core.shutdown();
+        drop(core);
+
+        let reopened = boot_core();
+        runtime.block_on(async {
+            let stats = dispatch(
+                &reopened,
+                &host,
+                WindowOrigin::Main,
+                "app_cache_stats",
+                None,
+            )
+            .await
+            .expect("reopened app_cache_stats");
+            assert_eq!(stats["mediaLimitBytes"], 0);
+        });
+        reopened.shutdown();
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
