@@ -79,8 +79,8 @@ internal fun openQqMusicUrl(context: Context, url: String) {
     openProjectUrl(context, url)
 }
 
-internal const val FEEDBACK_URL = "https://ltzu.top/yaqmc/feedback"
-internal const val GITHUB_ISSUES = "https://github.com/YAQMC/YAQMC-Android/issues/new"
+internal const val GITHUB_ISSUES = "https://github.com/sdsjf/YAQMC-Android/issues/new"
+internal const val FEEDBACK_URL = GITHUB_ISSUES
 
 internal fun copyFeedbackReport(context: Context, report: String, openWebsite: Boolean): Int {
     try {
@@ -127,7 +127,9 @@ internal fun NativeDiagnostics(model: NativeViewModel) {
                     NativeButton(onClick = { model.navigate(NativeRoute("issue-report")) }) {
                         Text(stringResource(R.string.native_diag_report_issue))
                     }
-                    DiagnosticUploadControls(upload, idle, onOpen = { confirmUpload = true }, onRetry = model::retryDiagnosticBundle)
+                    if (model.supportsDiagnosticUpload) {
+                        DiagnosticUploadControls(upload, idle, onOpen = { confirmUpload = true }, onRetry = model::retryDiagnosticBundle)
+                    }
                 }
             }
         }
@@ -364,8 +366,10 @@ internal fun NativeIssueReport(model: NativeViewModel) {
             enabled = summary.isNotBlank() && !state.busy) {
             Text(stringResource(R.string.native_issue_preview))
         } }
-        item { DiagnosticUploadControls(upload, !diagnostics.busy && !diagnostics.loading && !upload.busy,
-            onOpen = { confirmUpload = true }, onRetry = model::retryDiagnosticBundle) }
+        if (model.supportsDiagnosticUpload) {
+            item { DiagnosticUploadControls(upload, !diagnostics.busy && !diagnostics.loading && !upload.busy,
+                onOpen = { confirmUpload = true }, onRetry = model::retryDiagnosticBundle) }
+        }
         if (preview != null) {
             item { NativeTonalSurface {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

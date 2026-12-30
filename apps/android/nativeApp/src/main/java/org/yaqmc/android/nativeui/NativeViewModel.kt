@@ -35,7 +35,6 @@ import org.yaqmc.android.core.CoreManager
 import org.yaqmc.android.core.MobileLoginOwner
 import org.yaqmc.android.core.MobileLoginPolicy
 import org.yaqmc.android.R
-import org.yaqmc.android.AndroidDiagnosticUploader
 import org.yaqmc.android.DIAGNOSTIC_DESCRIPTION_MAX_BYTES
 import org.yaqmc.android.DiagnosticUploadHttpError
 import org.yaqmc.android.androidSupportDetails
@@ -63,9 +62,10 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     private val checkUpdate: () -> AndroidUpdateResult = {
         AndroidUpdateChecker(BuildConfig.VERSION_NAME.substringBefore("-native-")).check()
     },
-    private val uploadDiagnostics: suspend (File, String, (Int) -> Unit) -> String = AndroidDiagnosticUploader()::submit,
+    private val uploadDiagnostics: (suspend (File, String, (Int) -> Unit) -> String)? = null,
     private val checkUpstreamUpdate: () -> AndroidUpdateResult = { AndroidUpdateResult.NotAvailable },
 ) : AndroidViewModel(application), CoreManager.Callback {
+    val supportsDiagnosticUpload: Boolean get() = uploadDiagnostics != null
     constructor(application: Application) : this(
         application,
         NativeCore(application),
@@ -1298,6 +1298,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     }
 
     fun submitDiagnosticBundle(description: String) {
+        if (uploadDiagnostics == null) return
         if (_diagnosticUpload.value.busy || _diagnostics.value.busy || _diagnostics.value.loading) return
         val normalized = description.trim()
         if (normalized.toByteArray(Charsets.UTF_8).size > DIAGNOSTIC_DESCRIPTION_MAX_BYTES) return
@@ -1320,6 +1321,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     }
 
     private fun runDiagnosticUpload(attempt: DiagnosticUploadAttempt) {
+        val uploader = uploadDiagnostics ?: return
         _diagnosticUpload.value = NativeDiagnosticUploadState(preparing = true)
         action {
             try {
@@ -1341,7 +1343,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 }
                 _diagnosticUpload.value = NativeDiagnosticUploadState(progress = 0)
                 val receipt = withContext(Dispatchers.IO) {
-                    uploadDiagnostics(attempt.file, attempt.id) { progress ->
+                    uploader(attempt.file, attempt.id) { progress ->
                         _diagnosticUpload.update { current ->
                             if (current.progress != null) current.copy(progress = progress) else current
                         }

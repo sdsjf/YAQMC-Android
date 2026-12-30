@@ -1815,6 +1815,56 @@ mod tests {
             )
             .await;
             assert!(matches!(denied, Err(DispatchError::Denied(_))));
+
+            let preview = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "issue_reporter_preview",
+                Some(json!({
+                    "draft": {
+                        "category": "bug",
+                        "summary": "cache test",
+                        "description": "steps"
+                    },
+                    "request": {}
+                })),
+            )
+            .await
+            .expect("issue_reporter_preview");
+            let preview_url = preview["url"].as_str().expect("preview url");
+            assert!(
+                preview_url.starts_with("https://github.com/sdsjf/YAQMC-Android/issues/new"),
+                "unexpected issue preview url: {preview_url}"
+            );
+            for accepted in [
+                preview_url,
+                "https://github.com/sdsjf/YAQMC-Android/issues/new",
+            ] {
+                dispatch(
+                    &core,
+                    &host,
+                    WindowOrigin::Main,
+                    "issue_reporter_validate_url",
+                    Some(json!({ "url": accepted })),
+                )
+                .await
+                .expect("fork issue url accepted");
+            }
+            for rejected in [
+                "https://github.com/YAQMC/YAQMC/issues/new",
+                "https://github.com/YAQMC/YAQMC-Android/issues/new",
+            ] {
+                assert!(dispatch(
+                    &core,
+                    &host,
+                    WindowOrigin::Main,
+                    "issue_reporter_validate_url",
+                    Some(json!({ "url": rejected })),
+                )
+                .await
+                .is_err());
+            }
         });
         core.shutdown();
         drop(core);

@@ -244,7 +244,7 @@ class NativeMaintenanceUiTest {
                 assertEquals("Playback stops", params.getJSONObject("draft").getString("summary"))
                 assertEquals("Rotate the screen", params.getJSONObject("draft").getString("description"))
                 assertTrue(params.getString("hostDetails").contains("Android:"))
-                JSONObject("""{"title":"Preview title","body":"Safe technical details","url":"https://github.com/YAQMC/YAQMC-Android/issues/new","tooLongForBrowser":false}""")
+                JSONObject("""{"title":"Preview title","body":"Safe technical details","url":"https://github.com/sdsjf/YAQMC-Android/issues/new","tooLongForBrowser":false}""")
             }
             else -> JSONObject()
         } }
@@ -267,7 +267,7 @@ class NativeMaintenanceUiTest {
         compose.waitUntil(5000) { model.issueState.value.preview != null }
         list.performScrollToNode(hasText("Preview title"))
         compose.onNodeWithText("Preview title").assertIsDisplayed()
-        list.performScrollToNode(hasText("Copy report and open feedback website"))
+        list.performScrollToNode(hasText("Copy report and open GitHub Issues"))
         capture("feedback-preview")
         restoration.emulateSavedInstanceStateRestore()
         list.performScrollToNode(hasText("Rotate the screen"))
@@ -300,7 +300,7 @@ class NativeMaintenanceUiTest {
                 assertEquals("Reviewed title\n\nReviewed details", report?.getItemAt(0)?.text?.toString())
                 assertTrue(report?.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true)
                 assertEquals(Intent.ACTION_VIEW, opened?.action)
-                assertEquals("https://ltzu.top/yaqmc/feedback", opened?.dataString)
+                assertEquals("https://github.com/sdsjf/YAQMC-Android/issues/new", opened?.dataString)
                 assertEquals(R.string.native_issue_paste_on_site, model.message.value?.resource)
             } finally {
                 if (previous != null) clipboard.setPrimaryClip(previous)
