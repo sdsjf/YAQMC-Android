@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Yaqmc" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#6E56CF</item>
+        <item name="android:windowBackground">#121216</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

@@ -68,7 +68,7 @@ private fun systemDynamicColorScheme(context: android.content.Context, dark: Boo
 
 internal fun nativeDynamicKeyColor(context: android.content.Context, dark: Boolean): String? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
-    return systemDynamicColorScheme(context, dark).primary.toHexString()
+    return runCatching { systemDynamicColorScheme(context, dark).primary.toHexString() }.getOrNull()
 }
 
 private fun dynamicScheme(seed: String, dark: Boolean, style: String, spec: String): DynamicScheme {
@@ -165,7 +165,18 @@ internal fun nativeTypography(family: String): Typography {
 internal fun NativeBackdrop(settings: NativeAppearancePreferences, artwork: String?, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val assets = remember(context.filesDir) { NativeBackgroundAssets(File(context.filesDir, "native-backgrounds")) }
-    val image = when (settings.background) { "image" -> assets.resolve(settings.image); "artwork" -> artwork; else -> null }
+    val customImage by produceState<File?>(null, assets, settings.background, settings.image) {
+        value = if (settings.background == "image") {
+            withContext(Dispatchers.IO) { assets.resolve(settings.image) }
+        } else {
+            null
+        }
+    }
+    val image: Any? = when (settings.background) {
+        "image" -> customImage
+        "artwork" -> artwork
+        else -> null
+    }
     val base = if (settings.background in setOf("color", "image")) nativeColor(settings.backgroundColor) else MaterialTheme.colorScheme.background
     val blurArtwork = settings.background == "artwork"
     // A graphics-layer blur re-runs over the full-screen artwork on every lyric frame. Coil
@@ -174,6 +185,7 @@ internal fun NativeBackdrop(settings: NativeAppearancePreferences, artwork: Stri
     val imageModel = remember(context, image, blurArtwork) {
         if (image != null && blurArtwork) {
             ImageRequest.Builder(context).data(image)
+                .size(128)
                 .transformations(NativeLegacyBackdropBlur()).build()
         } else image
     }

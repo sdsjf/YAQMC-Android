@@ -15,21 +15,29 @@ class YaqmcApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         startupDiagnostics.installCrashRecorder(this)
-        initializeCore()
+        initializeCoreAsync()
+    }
+
+    private fun coreBuildJson(): String = JSONObject()
+        .put("platform", "android")
+        .put("appId", packageName)
+        .put("version", BuildConfig.VERSION_NAME)
+        .put("releaseChannel", "android")
+        .put("buildCommit", BuildConfig.YAQMC_BUILD_COMMIT)
+        .put("buildType", BuildConfig.BUILD_TYPE)
+        .toString()
+
+    internal fun initializeCoreAsync() {
+        startupDiagnostics.startCore()
+        CoreManager.initializeAsync(context = this, buildJson = coreBuildJson()) { error ->
+            startupDiagnostics.finishCore(error)
+        }
     }
 
     internal fun initializeCore() {
         startupDiagnostics.startCore()
-        val buildJson = JSONObject()
-            .put("platform", "android")
-            .put("appId", packageName)
-            .put("version", BuildConfig.VERSION_NAME)
-            .put("releaseChannel", "android")
-            .put("buildCommit", BuildConfig.YAQMC_BUILD_COMMIT)
-            .put("buildType", BuildConfig.BUILD_TYPE)
-            .toString()
         try {
-            CoreManager.initialize(context = this, buildJson = buildJson)
+            CoreManager.initialize(context = this, buildJson = coreBuildJson())
             startupDiagnostics.finishCore(null)
         } catch (error: Exception) {
             startupDiagnostics.finishCore(error)

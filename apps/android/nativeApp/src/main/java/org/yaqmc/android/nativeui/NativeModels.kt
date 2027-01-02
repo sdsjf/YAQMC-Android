@@ -1,5 +1,6 @@
 package org.yaqmc.android.nativeui
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaqmc.android.R
@@ -10,6 +11,7 @@ internal fun JSONObject.text(key: String, fallback: String = ""): String =
 internal fun JSONArray?.objects(): List<JSONObject> =
     if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
 
+@Immutable
 internal data class Track(val json: JSONObject) {
     val id: String = json.text("id")
     val providerId: String = json.optJSONObject("provider")?.text("providerId", "qqmusic") ?: "qqmusic"
@@ -27,12 +29,54 @@ internal data class Track(val json: JSONObject) {
     val artistLinks: List<EntityLink> = json.optJSONArray("artists").objects().map { EntityLink("artist", it.text("id"), it.text("name"), providerId, profileId) }
     val albumLink: EntityLink? = json.optJSONObject("album")?.let { EntityLink("album", it.text("id"), it.text("title"), providerId, profileId) }
     val writable: Boolean = json.optJSONObject("provider")?.text("trackId")?.isNotBlank() == true
+    val unavailableQualities: List<String> = json.optJSONArray("unavailableQualities")?.let { arr ->
+        List(arr.length()) { index -> arr.optString(index) }
+    }.orEmpty()
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Track) return false
+        return key == other.key &&
+            title == other.title &&
+            subtitle == other.subtitle &&
+            isOriginal == other.isOriginal &&
+            artists == other.artists &&
+            album == other.album &&
+            artworkImage == other.artworkImage &&
+            duration == other.duration &&
+            favorite == other.favorite &&
+            writable == other.writable &&
+            artistLinks == other.artistLinks &&
+            albumLink == other.albumLink &&
+            unavailableQualities == other.unavailableQualities
+    }
+
+    override fun hashCode(): Int {
+        var result = key.hashCode()
+        result = 31 * result + title.hashCode()
+        result = 31 * result + subtitle.hashCode()
+        result = 31 * result + isOriginal.hashCode()
+        result = 31 * result + artists.hashCode()
+        result = 31 * result + album.hashCode()
+        result = 31 * result + (artworkImage?.hashCode() ?: 0)
+        result = 31 * result + duration.hashCode()
+        result = 31 * result + favorite.hashCode()
+        result = 31 * result + writable.hashCode()
+        result = 31 * result + artistLinks.hashCode()
+        result = 31 * result + (albumLink?.hashCode() ?: 0)
+        result = 31 * result + unavailableQualities.hashCode()
+        return result
+    }
 }
 
+@Immutable
 internal data class EntityLink(val kind: String, val id: String, val title: String, val providerId: String = "qqmusic", val profileId: String = "default")
 
+@Immutable
 internal sealed interface CatalogTarget {
+    @Immutable
     data class Entity(val kind: String, val id: String) : CatalogTarget
+    @Immutable
     data class External(val url: String) : CatalogTarget
 
     companion object {
@@ -64,6 +108,7 @@ internal fun isAllowedQqMusicHttpsUrl(value: String): Boolean {
     return uri.host?.lowercase() == "y.qq.com"
 }
 
+@Immutable
 internal data class CatalogItem(
     val kind: String,
     val json: JSONObject,
@@ -88,8 +133,50 @@ internal data class CatalogItem(
     val navigationId: String get() = entityTarget?.id ?: id
     val navigable: Boolean get() = entityTarget != null || externalUrl != null ||
         kind in setOf("playlist", "album", "artist", "area", "account-playlist", "mv", "podcast")
+    private val ownership: String = json.text("ownership")
+    private val capabilitiesKey: String = json.optJSONObject("capabilities")?.toString().orEmpty()
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CatalogItem) return false
+        return kind == other.kind &&
+            id == other.id &&
+            playbackKey == other.playbackKey &&
+            title == other.title &&
+            subtitle == other.subtitle &&
+            artworkImage == other.artworkImage &&
+            subtitleText == other.subtitleText &&
+            titleText == other.titleText &&
+            continuation == other.continuation &&
+            previewOnly == other.previewOnly &&
+            providerId == other.providerId &&
+            profileId == other.profileId &&
+            target == other.target &&
+            ownership == other.ownership &&
+            capabilitiesKey == other.capabilitiesKey
+    }
+
+    override fun hashCode(): Int {
+        var result = kind.hashCode()
+        result = 31 * result + id.hashCode()
+        result = 31 * result + playbackKey.hashCode()
+        result = 31 * result + title.hashCode()
+        result = 31 * result + subtitle.hashCode()
+        result = 31 * result + (artworkImage?.hashCode() ?: 0)
+        result = 31 * result + (subtitleText?.hashCode() ?: 0)
+        result = 31 * result + (titleText?.hashCode() ?: 0)
+        result = 31 * result + (continuation?.hashCode() ?: 0)
+        result = 31 * result + previewOnly.hashCode()
+        result = 31 * result + providerId.hashCode()
+        result = 31 * result + profileId.hashCode()
+        result = 31 * result + (target?.hashCode() ?: 0)
+        result = 31 * result + ownership.hashCode()
+        result = 31 * result + capabilitiesKey.hashCode()
+        return result
+    }
 }
 
+@Immutable
 internal data class FeedSection(
     val title: NativeText,
     val cards: List<CatalogItem> = emptyList(),
@@ -99,8 +186,10 @@ internal data class FeedSection(
     val layoutKey: String = "",
 )
 
+@Immutable
 internal data class CatalogTab(val id: String, val title: NativeText)
 
+@Immutable
 internal data class CatalogPage(
     val title: NativeText,
     val subtitle: NativeText = NativeText(),

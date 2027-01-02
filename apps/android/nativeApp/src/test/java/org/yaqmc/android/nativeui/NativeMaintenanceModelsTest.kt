@@ -77,4 +77,13 @@ class NativeMaintenanceModelsTest {
         assertEquals("Unlimited", readableCacheLimit(0L, "Unlimited"))
         assertEquals(readableBytes(256L * 1024 * 1024), readableCacheLimit(256L * 1024 * 1024, "Unlimited"))
     }
+
+    @Test fun fileShareSpecIncludesNewTaskAndReadGrantForAllExports() {
+        for (mime in listOf("application/json", "text/csv", "application/zip")) {
+            val spec = fileShareSpec(mime)
+            assertEquals(mime, spec.mimeType)
+            assertTrue(spec.sendFlags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            assertTrue(spec.chooserFlags and android.content.Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        }
+    }
 }

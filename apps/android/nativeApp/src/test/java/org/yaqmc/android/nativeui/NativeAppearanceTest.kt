@@ -62,6 +62,16 @@ class NativeAppearanceTest {
         // A chosen key color takes priority over the wallpaper seed.
         assertNotEquals(nativeColorScheme(settings.copy(keyColor = "#F44336"), false, dynamic).primary,
             nativeColorScheme(settings, false, dynamic).primary)
+        // Selected style and spec still apply when using the wallpaper dynamic key color.
+        val styled = settings.copy(colorStyle = "Vibrant", colorSpec = "SPEC_2021")
+        assertEquals(
+            nativeColorScheme(styled.copy(keyColor = dynamic), true).primary,
+            nativeColorScheme(styled, true, dynamic).primary,
+        )
+        assertEquals(
+            nativeColorScheme(styled.copy(keyColor = dynamic), false).surfaceContainerHighest,
+            nativeColorScheme(styled, false, dynamic).surfaceContainerHighest,
+        )
     }
 
     @Test fun monetSchemesKeepRoleContrastAcrossStylesAndSpecs() {

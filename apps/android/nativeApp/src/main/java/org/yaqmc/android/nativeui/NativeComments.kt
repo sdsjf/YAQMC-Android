@@ -57,14 +57,47 @@ private val LOGIN_ERRORS = setOf("authentication-expired", "authorization-reject
 private fun commentFailure(error: Throwable, fallback: Int): NativeText =
     NativeText(if (error is CoreFailure && error.code in LOGIN_ERRORS) R.string.native_comments_login_required else fallback)
 
-private fun JSONObject.withLike(liked: Boolean): JSONObject {
-    val previous = optBoolean("isLiked")
-    val count = optLong("likedCount") + when {
-        previous == liked -> 0L
-        liked -> 1L
-        else -> -1L
+@Immutable
+private data class CommentUi(
+    val id: String,
+    val author: String,
+    val avatarUrl: String,
+    val content: String,
+    val timeMs: Long?,
+    val location: String?,
+    val liked: Boolean,
+    val likedCount: Long,
+    val replyCount: Long,
+    val replyToAuthor: String?,
+    val replyToContent: String?,
+) {
+    fun withLike(liked: Boolean): CommentUi {
+        val nextCount = likedCount + when {
+            this.liked == liked -> 0L
+            liked -> 1L
+            else -> -1L
+        }
+        return copy(liked = liked, likedCount = nextCount.coerceAtLeast(0L))
     }
-    return JSONObject(toString()).put("isLiked", liked).put("likedCount", count.coerceAtLeast(0L))
+
+    companion object {
+        fun parse(value: JSONObject): CommentUi {
+            val quote = value.optJSONObject("replyTo")
+            return CommentUi(
+                id = value.text("id"),
+                author = value.text("author"),
+                avatarUrl = value.text("avatarUrl"),
+                content = value.text("content").decodeCommentText(),
+                timeMs = value.optLong("timeMs").takeIf { it > 0 },
+                location = value.text("location").takeIf(String::isNotBlank),
+                liked = value.optBoolean("isLiked"),
+                likedCount = value.optLong("likedCount"),
+                replyCount = value.optLong("replyCount"),
+                replyToAuthor = quote?.text("author"),
+                replyToContent = quote?.text("content")?.decodeCommentText(),
+            )
+        }
+    }
 }
 
 private fun commentScope(route: NativeRoute, requestId: String? = null) =
@@ -72,11 +105,11 @@ private fun commentScope(route: NativeRoute, requestId: String? = null) =
         if (requestId != null) put("requestId", requestId)
     }
 
-private suspend fun requestLike(model: NativeViewModel, route: NativeRoute, comment: JSONObject): JSONObject {
-    val request = JSONObject().put("songId", route.id).put("commentId", comment.text("id"))
-        .put("liked", !comment.optBoolean("isLiked"))
+private suspend fun requestLike(model: NativeViewModel, route: NativeRoute, comment: CommentUi): CommentUi {
+    val request = JSONObject().put("songId", route.id).put("commentId", comment.id)
+        .put("liked", !comment.liked)
     val result = model.core.objectResult("provider_set_comment_liked", commentScope(route).put("request", request))
-    return comment.withLike(result.optBoolean("liked", !comment.optBoolean("isLiked")))
+    return comment.withLike(result.optBoolean("liked", !comment.liked))
 }
 
 private suspend fun requestComments(
@@ -98,7 +131,7 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
     val scope = rememberCoroutineScope()
     var sort by remember(route) { mutableStateOf("hot") }
     var page by remember(route, sort) { mutableStateOf<JSONObject?>(null) }
-    var rows by remember(route, sort) { mutableStateOf(emptyList<JSONObject>()) }
+    var rows by remember(route, sort) { mutableStateOf(emptyList<CommentUi>()) }
     var cursor by remember(route, sort) { mutableStateOf<String?>(null) }
     var revision by remember(route, sort) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
@@ -107,7 +140,7 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
     var actionError by remember { mutableStateOf<NativeText?>(null) }
     var activeRequest by remember { mutableStateOf("") }
     var draft by rememberSaveable(route) { mutableStateOf("") }
-    var replyTarget by remember(route) { mutableStateOf<JSONObject?>(null) }
+    var replyTarget by remember(route) { mutableStateOf<CommentUi?>(null) }
     var sending by remember { mutableStateOf(false) }
     var composerError by remember { mutableStateOf<NativeText?>(null) }
     var repliesRevision by remember(route) { mutableIntStateOf(0) }
@@ -122,8 +155,8 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
         error = null
         try {
             val result = requestComments(model, route, sort, cursor, parentId = null, requestId = requestId)
-            rows = (if (!appending) emptyList() else rows).plus(result.optJSONArray("items").objects())
-                .distinctBy { it.text("id") }
+            val parsed = result.optJSONArray("items").objects().map(CommentUi::parse)
+            rows = (if (!appending) emptyList() else rows).plus(parsed).distinctBy { it.id }
             page = result
             cursor = result.text("nextCursor").takeIf(String::isNotBlank)
         } catch (cancelled: CancellationException) {
@@ -161,12 +194,12 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
         revision++
     }
 
-    fun toggleLike(comment: JSONObject) {
+    fun toggleLike(comment: CommentUi) {
         actionError = null
         scope.launch {
             try {
                 val updated = requestLike(model, route, comment)
-                rows = rows.map { if (it.text("id") == updated.text("id")) updated else it }
+                rows = rows.map { if (it.id == updated.id) updated else it }
             } catch (failure: Throwable) {
                 actionError = commentFailure(failure, R.string.native_comments_like_failed)
             }
@@ -181,7 +214,7 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
         scope.launch {
             try {
                 val request = JSONObject().put("songId", route.id).put("content", content)
-                    .put("replyToCommentId", replyTarget?.text("id") ?: JSONObject.NULL)
+                    .put("replyToCommentId", replyTarget?.id ?: JSONObject.NULL)
                 model.core.objectResult("provider_create_comment", commentScope(route).put("request", request))
                 draft = ""
                 replyTarget = null
@@ -218,8 +251,8 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
                     }
                 }
             }
-            items(rows, key = { it.text("id") }) { comment ->
-                val id = comment.text("id")
+            items(rows, key = { it.id }) { comment ->
+                val id = comment.id
                 CommentCard(
                     comment = comment,
                     writesSupported = writesSupported,
@@ -232,7 +265,7 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
                     onLike = { toggleLike(comment) },
                     onReply = { replyTarget = comment },
                     replies = {
-                        CommentReplies(model, route, comment, writesSupported, repliesRevision,
+                        CommentReplies(model, route, comment.id, writesSupported, repliesRevision,
                             onReply = { replyTarget = it }, onError = { actionError = it })
                     },
                 )
@@ -252,7 +285,7 @@ internal fun NativeComments(model: NativeViewModel, route: NativeRoute) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     replyTarget?.let { target ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(R.string.native_comments_reply_to, target.text("author")),
+                            Text(stringResource(R.string.native_comments_reply_to, target.author),
                                 style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             NativeTextButton(onClick = { replyTarget = null }) { Text(stringResource(R.string.native_comments_cancel_reply)) }
@@ -289,33 +322,30 @@ private fun CommentAvatar(url: String, author: String, modifier: Modifier = Modi
 
 @Composable
 private fun CommentRow(
-    comment: JSONObject,
+    comment: CommentUi,
     writesSupported: Boolean,
     avatarSize: Dp,
     onLike: () -> Unit,
     onReply: () -> Unit,
 ) {
-    val liked = comment.optBoolean("isLiked")
-    val timeMs = comment.optLong("timeMs").takeIf { it > 0 }
-    val location = comment.text("location").takeIf(String::isNotBlank)
-    val author = comment.text("author").ifBlank { stringResource(R.string.native_comments_anonymous) }
+    val author = comment.author.ifBlank { stringResource(R.string.native_comments_anonymous) }
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        CommentAvatar(comment.text("avatarUrl"), author, Modifier.size(avatarSize))
+        CommentAvatar(comment.avatarUrl, author, Modifier.size(avatarSize))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(author, style = MaterialTheme.typography.titleSmall, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if (timeMs != null) Text(DateUtils.getRelativeTimeSpanString(timeMs).toString(),
+                if (comment.timeMs != null) Text(DateUtils.getRelativeTimeSpanString(comment.timeMs).toString(),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(comment.text("content").decodeCommentText(), style = MaterialTheme.typography.bodyMedium)
-            comment.optJSONObject("replyTo")?.let { quote ->
-                Text("${quote.text("author")}：${quote.text("content").decodeCommentText()}", style = MaterialTheme.typography.bodySmall,
+            Text(comment.content, style = MaterialTheme.typography.bodyMedium)
+            if (comment.replyToAuthor != null && comment.replyToContent != null) {
+                Text("${comment.replyToAuthor}：${comment.replyToContent}", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (location != null) Text(stringResource(R.string.native_comments_ip, location),
+                if (comment.location != null) Text(stringResource(R.string.native_comments_ip, comment.location),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 else Spacer(Modifier.weight(1f))
@@ -324,15 +354,15 @@ private fun CommentRow(
                         Text(stringResource(R.string.native_comments_reply))
                     }
                     NativeTextButton(onClick = onLike, size = NativeButtonSize.ExtraSmall) {
-                        Icon(if (liked) NativeIcons.HeartFilled else NativeIcons.Heart, null, Modifier.size(15.dp),
-                            tint = if (liked) MaterialTheme.colorScheme.error else LocalContentColor.current)
+                        Icon(if (comment.liked) NativeIcons.HeartFilled else NativeIcons.Heart, null, Modifier.size(15.dp),
+                            tint = if (comment.liked) MaterialTheme.colorScheme.error else LocalContentColor.current)
                         Spacer(Modifier.width(3.dp))
-                        Text(comment.optLong("likedCount").toString())
+                        Text(comment.likedCount.toString())
                     }
                 } else Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     Icon(NativeIcons.Heart, null, Modifier.size(14.dp))
-                    Text(comment.optLong("likedCount").toString(), style = MaterialTheme.typography.labelMedium)
+                    Text(comment.likedCount.toString(), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -341,7 +371,7 @@ private fun CommentRow(
 
 @Composable
 private fun CommentCard(
-    comment: JSONObject,
+    comment: CommentUi,
     writesSupported: Boolean,
     topLevel: Boolean,
     repliesSupported: Boolean,
@@ -353,11 +383,11 @@ private fun CommentCard(
 ) {
     Column(Modifier.fillMaxWidth()) {
         CommentRow(comment, writesSupported, if (topLevel) 40.dp else 32.dp, onLike, onReply)
-        if (topLevel && repliesSupported && comment.optLong("replyCount") > 0) {
+        if (topLevel && repliesSupported && comment.replyCount > 0) {
             Row(Modifier.padding(start = 52.dp)) {
                 NativeTextButton(onClick = onToggleReplies, size = NativeButtonSize.ExtraSmall) {
                     Text(stringResource(if (expanded) R.string.native_comments_hide_replies else R.string.native_comments_replies,
-                        comment.optLong("replyCount")))
+                        comment.replyCount))
                     Spacer(Modifier.width(2.dp))
                     Icon(if (expanded) NativeIcons.ChevronUp else NativeIcons.ChevronDown, null, Modifier.size(16.dp))
                 }
@@ -373,15 +403,14 @@ private fun CommentCard(
 private fun CommentReplies(
     model: NativeViewModel,
     route: NativeRoute,
-    parent: JSONObject,
+    parentId: String,
     writesSupported: Boolean,
     refreshKey: Int,
-    onReply: (JSONObject) -> Unit,
+    onReply: (CommentUi) -> Unit,
     onError: (NativeText) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val parentId = parent.text("id")
-    var items by remember(parentId, refreshKey) { mutableStateOf(emptyList<JSONObject>()) }
+    var items by remember(parentId, refreshKey) { mutableStateOf(emptyList<CommentUi>()) }
     var cursor by remember(parentId, refreshKey) { mutableStateOf<String?>(null) }
     var revision by remember(parentId, refreshKey) { mutableIntStateOf(0) }
     var loading by remember(parentId, refreshKey) { mutableStateOf(false) }
@@ -396,8 +425,8 @@ private fun CommentReplies(
         error = null
         try {
             val result = requestComments(model, route, sort = "hot", cursor = cursor, parentId = parentId, requestId = requestId)
-            items = (if (appending) items else emptyList()).plus(result.optJSONArray("items").objects())
-                .distinctBy { it.text("id") }
+            val parsed = result.optJSONArray("items").objects().map(CommentUi::parse)
+            items = (if (appending) items else emptyList()).plus(parsed).distinctBy { it.id }
             cursor = result.text("nextCursor").takeIf(String::isNotBlank)
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
@@ -413,13 +442,13 @@ private fun CommentReplies(
 
     Column(Modifier.padding(start = 16.dp)) {
         items.forEach { reply ->
-            val replyId = reply.text("id")
+            val replyId = reply.id
             CommentRow(reply, writesSupported, 32.dp,
                 onLike = {
                     scope.launch {
                         try {
                             val updated = requestLike(model, route, reply)
-                            items = items.map { if (it.text("id") == replyId) updated else it }
+                            items = items.map { if (it.id == replyId) updated else it }
                         } catch (failure: Throwable) {
                             onError(commentFailure(failure, R.string.native_comments_like_failed))
                         }

@@ -1,8 +1,10 @@
 package org.yaqmc.android.nativeui
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import org.yaqmc.android.R
 
+@Immutable
 internal data class AccountUi(
     val state: String = "guest", val nickname: String = "", val avatar: String = "",
     val qr: String = "", val attempt: String = "", val canFavorite: Boolean = false,
@@ -11,6 +13,9 @@ internal data class AccountUi(
     val upstreamCode: Int? = null,
     val providerId: String = "qqmusic", val profileId: String = "default",
 ) {
+    private val entitlementKey: String = entitlement?.toString().orEmpty()
+    private val capabilitiesKey: String = capabilities.toString()
+
     val authenticated: Boolean get() = state == "authenticated"
     val loginPending: Boolean get() = state in setOf("starting-login", "waiting-for-scan", "waiting-for-confirmation")
     val needsLogin: Boolean get() = state in setOf("guest", "session-expired", "reauthentication-required", "expired", "cancelled", "rejected")
@@ -20,6 +25,43 @@ internal data class AccountUi(
     fun owns(track: Track): Boolean = track.providerId == providerId && track.profileId == profileId
     fun canFavorite(track: Track): Boolean = authenticated && canFavorite && owns(track) && track.writable
     fun canWrite(track: Track): Boolean = authenticated && capabilities.optBoolean("playlistWrite") && owns(track) && track.writable
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AccountUi) return false
+        return state == other.state &&
+            nickname == other.nickname &&
+            avatar == other.avatar &&
+            qr == other.qr &&
+            attempt == other.attempt &&
+            canFavorite == other.canFavorite &&
+            identity == other.identity &&
+            entitlementKey == other.entitlementKey &&
+            revision == other.revision &&
+            capabilitiesKey == other.capabilitiesKey &&
+            expiresAt == other.expiresAt &&
+            upstreamCode == other.upstreamCode &&
+            providerId == other.providerId &&
+            profileId == other.profileId
+    }
+
+    override fun hashCode(): Int {
+        var result = state.hashCode()
+        result = 31 * result + nickname.hashCode()
+        result = 31 * result + avatar.hashCode()
+        result = 31 * result + qr.hashCode()
+        result = 31 * result + attempt.hashCode()
+        result = 31 * result + canFavorite.hashCode()
+        result = 31 * result + identity.hashCode()
+        result = 31 * result + entitlementKey.hashCode()
+        result = 31 * result + revision.hashCode()
+        result = 31 * result + capabilitiesKey.hashCode()
+        result = 31 * result + (expiresAt?.hashCode() ?: 0)
+        result = 31 * result + (upstreamCode ?: 0)
+        result = 31 * result + providerId.hashCode()
+        result = 31 * result + profileId.hashCode()
+        return result
+    }
 
     companion object {
         fun parse(value: JSONObject): AccountUi {
@@ -34,6 +76,7 @@ internal data class AccountUi(
     }
 }
 
+@Immutable
 internal data class PhoneLoginUi(
     val open: Boolean = false,
     val countryCode: String = "86",
@@ -88,11 +131,45 @@ internal fun phoneAttemptKeepsRetries(error: Exception): Boolean {
 
 internal fun safePhoneSecurityUrl(value: String): String? {
     val url = value.trim()
-    if (url.isEmpty() || url.length > 2_048 || url.any(Char::isWhitespace)) return null
+    if (url.isEmpty() || url.length > 2_048 || url.any { it.isWhitespace() || it.isISOControl() }) return null
     return runCatching {
         val uri = java.net.URI(url)
         url.takeIf { uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() && uri.userInfo == null }
     }.getOrNull()
+}
+
+internal enum class PhoneSecurityNavigationAction {
+    AllowMain,
+    AllowSubframe,
+    Block,
+    Verified,
+    Rejected,
+}
+
+internal fun resolvePhoneSecurityNavigation(
+    url: String,
+    scheme: String?,
+    isForMainFrame: Boolean,
+): PhoneSecurityNavigationAction {
+    parsePhoneSecurityBridgeStatus(url)?.let { status ->
+        return if (status == PhoneSecurityBridgeStatus.Verified) {
+            PhoneSecurityNavigationAction.Verified
+        } else {
+            PhoneSecurityNavigationAction.Rejected
+        }
+    }
+    if (isForMainFrame) {
+        return if (safePhoneSecurityUrl(url) != null) {
+            PhoneSecurityNavigationAction.AllowMain
+        } else {
+            PhoneSecurityNavigationAction.Block
+        }
+    }
+    return if (scheme?.lowercase() in setOf("https", "about", "blob", "data")) {
+        PhoneSecurityNavigationAction.AllowSubframe
+    } else {
+        PhoneSecurityNavigationAction.Block
+    }
 }
 
 internal enum class PhoneSecurityBridgeStatus { Verified, Rejected }
@@ -159,6 +236,7 @@ private fun phoneSecurityJsonStatus(payload: JSONObject): PhoneSecurityBridgeSta
     return if (status == 0) PhoneSecurityBridgeStatus.Verified else PhoneSecurityBridgeStatus.Rejected
 }
 
+@Immutable
 internal data class PlaylistPickerState(val track: Track, val playlists: List<CatalogItem> = emptyList(), val cursor: String? = null,
     val loaded: Boolean = false, val loading: Boolean = true, val error: NativeText? = null, val stale: Boolean = false)
 

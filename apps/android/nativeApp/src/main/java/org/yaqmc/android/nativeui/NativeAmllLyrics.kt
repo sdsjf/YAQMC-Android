@@ -7,12 +7,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -74,6 +80,118 @@ private fun LyricLine.amllWords(start: Long, end: Long, wordSynchronized: Boolea
     }
 }
 
+private val AmllEdgeFadeBrush = Brush.verticalGradient(
+    0f to Color.Transparent,
+    0.06f to Color.Black,
+    0.94f to Color.Black,
+    1f to Color.Transparent,
+)
+
+@Composable
+internal fun AmllLyricList(
+    lyrics: Lyrics,
+    playerFlow: StateFlow<PlayerState>,
+    playing: Boolean,
+    settings: NativeLyricPreferences,
+    seek: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    baseSize: Float? = null,
+    fadeEdges: Boolean = false,
+    active: Boolean = true,
+) {
+    val lines = remember(lyrics, settings.translation, settings.romanization, lyrics.wordSynchronized) { lyrics.amllLines(settings) }
+    val state = remember(lyrics.songId) { AMLLPlayerState(initialPositionMs = 0L, initialIsPlaying = playing) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lines) { state.setLyricLines(lines) }
+    LaunchedEffect(playerFlow, playing, active, settings.timingOffsetMs, lyrics.offset, lifecycle) {
+        fun display(position: Long): Long =
+            (position + settings.timingOffsetMs - lyrics.offset).coerceAtLeast(0L)
+        val initial = playerFlow.value
+        val initialPos = if (initial.duration > 0L) initial.position.coerceAtMost(initial.duration) else initial.position
+        state.update(display(initialPos), active && playing)
+        if (!active) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (!playing) {
+                playerFlow.map { it.position }.distinctUntilChanged().collect {
+                    state.update(display(it), false)
+                }
+                return@repeatOnLifecycle
+            }
+            // Single vsync loop drives AMLL directly from Core samples, avoiding a second frame loop.
+            val startedNanos = System.nanoTime()
+            val startedWall = System.currentTimeMillis()
+            val clock = LyricClock().apply { reset(playerFlow.value.position, startedNanos) }
+            var lastSampledAt = Long.MIN_VALUE
+            var lastSamplePosition = Long.MIN_VALUE
+            while (isActive) {
+                withFrameNanos { frameNanos ->
+                    val current = playerFlow.value
+                    if (current.sampledAt != lastSampledAt || current.position != lastSamplePosition) {
+                        lastSampledAt = current.sampledAt
+                        lastSamplePosition = current.position
+                        val frameWall = startedWall + (frameNanos - startedNanos) / 1_000_000L
+                        val sampleAgeMs = if (current.sampledAt > 0L) {
+                            (frameWall - current.sampledAt).coerceIn(0L, 2_000L)
+                        } else {
+                            0L
+                        }
+                        clock.sync(current.position, sampleAgeMs, frameNanos)
+                    }
+                    val projected = clock.valueAt(frameNanos)
+                    val duration = current.duration
+                    val clamped = if (duration > 0L) projected.coerceAtMost(duration) else projected
+                    state.update(display(clamped), true)
+                }
+            }
+        }
+    }
+    // AMLL draws lines on a Canvas, so mirror the renderer's active line into semantics for
+    // accessibility and UI checks without invalidating on every position tick.
+    val activeText by remember(state) { derivedStateOf { state.lyricLines.getOrNull(state.activeLineIndex)?.text.orEmpty() } }
+    BoxWithConstraints(modifier.fillMaxHeight().testTag("lyrics-viewport")) {
+        val size = (baseSize ?: (maxHeight.value * 0.085f).coerceIn(22f, 48f)) * settings.fontScale
+        val activeColor = MaterialTheme.colorScheme.primary
+        val onBackground = MaterialTheme.colorScheme.onBackground
+        val style = remember(activeColor, onBackground, size, settings) {
+            val secondary = onBackground.copy(alpha = 0.72f)
+            AMLLStyle(
+                activeColor = activeColor,
+                inactiveColor = onBackground.copy(alpha = 0.85f),
+                secondaryActiveColor = secondary,
+                secondaryInactiveColor = secondary,
+                lineFontSize = size.sp,
+                secondaryFontSize = (size * 0.55f).sp,
+                lyricFontWeight = FontWeight(settings.fontWeight),
+                enableScale = settings.scale,
+                enableBlur = settings.blur,
+                enableSpring = settings.spring,
+                hidePassedLines = settings.hidePassed,
+                wordFadeWidthEm = (settings.fadeWidth * 2f).coerceIn(0.2f, 2f),
+                lineHeight = (size * settings.lineHeight).sp,
+            )
+        }
+        val edgeFade = if (fadeEdges) Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                drawRect(AmllEdgeFadeBrush, blendMode = BlendMode.DstIn)
+            } else Modifier
+        Box(Modifier.fillMaxSize().then(edgeFade).testTag("lyrics-surface").semantics {
+            if (activeText.isNotEmpty()) contentDescription = activeText
+        }) {
+            AMLLPlayer(
+                state = state,
+                modifier = Modifier.fillMaxSize(),
+                style = style,
+                onLineClick = { line ->
+                    val media = line.startTimeMs - settings.timingOffsetMs + lyrics.offset
+                    seek(media.coerceAtLeast(0L))
+                    state.seekTo(line.startTimeMs.coerceAtLeast(0L))
+                },
+            )
+        }
+    }
+}
+
 @Composable
 internal fun AmllLyricList(
     lyrics: Lyrics, clock: State<Long>, playing: Boolean, settings: NativeLyricPreferences,
@@ -89,41 +207,39 @@ internal fun AmllLyricList(
             snapshotFlow { clock.value }.collect { state.update(display(it), false) }
             return@LaunchedEffect
         }
-        // Push every vsync frame straight into AMLL instead of observing the clock through
-        // snapshotFlow: the observer hop lands after the current draw on some frames, so the
-        // renderer repeats a step and then jumps two steps, visibly stuttering word motion.
         while (isActive) {
             withFrameNanos {
                 state.update(display(clock.value), true)
             }
         }
     }
-    // AMLL draws lines on a Canvas, so mirror the renderer's active line into semantics for
-    // accessibility and UI checks without invalidating on every position tick.
     val activeText by remember(state) { derivedStateOf { state.lyricLines.getOrNull(state.activeLineIndex)?.text.orEmpty() } }
     BoxWithConstraints(modifier.fillMaxHeight().testTag("lyrics-viewport")) {
         val size = (baseSize ?: (maxHeight.value * 0.085f).coerceIn(22f, 48f)) * settings.fontScale
-        val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f)
-        val style = AMLLStyle(
-            activeColor = MaterialTheme.colorScheme.primary,
-            inactiveColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
-            secondaryActiveColor = secondary,
-            secondaryInactiveColor = secondary,
-            lineFontSize = size.sp,
-            secondaryFontSize = (size * 0.55f).sp,
-            lyricFontWeight = FontWeight(settings.fontWeight),
-            enableScale = settings.scale,
-            enableBlur = settings.blur,
-            enableSpring = settings.spring,
-            hidePassedLines = settings.hidePassed,
-            wordFadeWidthEm = (settings.fadeWidth * 2f).coerceIn(0.2f, 2f),
-            lineHeight = (size * settings.lineHeight).sp,
-        )
+        val activeColor = MaterialTheme.colorScheme.primary
+        val onBackground = MaterialTheme.colorScheme.onBackground
+        val style = remember(activeColor, onBackground, size, settings) {
+            val secondary = onBackground.copy(alpha = 0.72f)
+            AMLLStyle(
+                activeColor = activeColor,
+                inactiveColor = onBackground.copy(alpha = 0.85f),
+                secondaryActiveColor = secondary,
+                secondaryInactiveColor = secondary,
+                lineFontSize = size.sp,
+                secondaryFontSize = (size * 0.55f).sp,
+                lyricFontWeight = FontWeight(settings.fontWeight),
+                enableScale = settings.scale,
+                enableBlur = settings.blur,
+                enableSpring = settings.spring,
+                hidePassedLines = settings.hidePassed,
+                wordFadeWidthEm = (settings.fadeWidth * 2f).coerceIn(0.2f, 2f),
+                lineHeight = (size * settings.lineHeight).sp,
+            )
+        }
         val edgeFade = if (fadeEdges) Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .drawWithContent {
                 drawContent()
-                drawRect(Brush.verticalGradient(0f to Color.Transparent, 0.06f to Color.Black,
-                    0.94f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+                drawRect(AmllEdgeFadeBrush, blendMode = BlendMode.DstIn)
             } else Modifier
         Box(Modifier.fillMaxSize().then(edgeFade).testTag("lyrics-surface").semantics {
             if (activeText.isNotEmpty()) contentDescription = activeText

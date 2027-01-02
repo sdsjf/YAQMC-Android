@@ -40,7 +40,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -58,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.request.ImageRequest
+import coil3.request.transformations
 import org.yaqmc.android.R
 
 private val SpotlightTextShadow = Shadow(Color.Black.copy(alpha = 0.55f), Offset(0f, 1f), 10f)
@@ -80,12 +81,20 @@ internal fun SpotlightCard(card: CatalogItem, model: NativeViewModel, modifier: 
             if (track.artists.isNotBlank()) "${track.title} - ${track.artists}" else track.title
         }.orEmpty()
     }
+    val blurredBackdrop = remember(context, card.artworkImage) {
+        card.artworkImage?.let { image ->
+            ImageRequest.Builder(context)
+                .data(image)
+                .size(128)
+                .transformations(NativeLegacyBackdropBlur())
+                .build()
+        }
+    }
     fun open() { if (card.continuation != null) model.playCard(card) else model.open(context, card) }
 
     Box(modifier.aspectRatio(0.75f).clip(MaterialTheme.shapes.largeIncreased).background(MaterialTheme.colorScheme.scrim)) {
-        Artwork(card.artworkImage, Modifier.matchParentSize()
-            .graphicsLayer { scaleX = 1.4f; scaleY = 1.4f }
-            .blur(26.dp), homeArtworkViewport)
+        Artwork(blurredBackdrop, Modifier.matchParentSize()
+            .graphicsLayer { scaleX = 1.25f; scaleY = 1.25f })
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
             0f to MaterialTheme.colorScheme.scrim.copy(alpha = 0.3f), 0.45f to Color.Transparent)))
         Artwork(card.artworkImage, Modifier.align(Alignment.BottomCenter).fillMaxWidth().aspectRatio(1f)
@@ -101,7 +110,8 @@ internal fun SpotlightCard(card: CatalogItem, model: NativeViewModel, modifier: 
                 style = MaterialTheme.typography.labelSmall.copy(shadow = SpotlightTextShadow))
         }
         if (caption.isNotBlank()) Text(caption, Modifier.align(Alignment.BottomStart)
-            .padding(start = 14.dp, end = 62.dp, bottom = 14.dp).basicMarquee(iterations = Int.MAX_VALUE),
+            .padding(start = 14.dp, end = 62.dp, bottom = 14.dp)
+            .basicMarquee(iterations = 2, initialDelayMillis = 1500),
             color = Color.White, maxLines = 1, softWrap = false,
             style = MaterialTheme.typography.labelSmall.copy(shadow = SpotlightTextShadow))
         failure?.let { error -> Text(error.resolve(), Modifier.align(Alignment.BottomStart).fillMaxWidth()
@@ -133,7 +143,8 @@ private fun Modifier.fadeTopIntoBlur(): Modifier = this
 internal fun RadarRecommendationGrid(tracks: List<Track>, model: NativeViewModel, share: (Track) -> Unit,
     homeArtworkViewport: HomeArtworkViewport?, enabled: Boolean, continuation: String?) {
     if (tracks.isEmpty()) return
-    val player by model.player.collectAsStateWithLifecycle()
+    val currentKey by model.collectPlayerSlice { it.current?.key }
+    val columns = remember(tracks) { tracks.chunked(3) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val visibleColumns = if (maxWidth >= 720.dp) 2 else 1
         val columnSpacing = 12.dp
@@ -144,12 +155,12 @@ internal fun RadarRecommendationGrid(tracks: List<Track>, model: NativeViewModel
         LazyRow(Modifier.fillMaxWidth().testTag("radar-pager"), state = listState,
             flingBehavior = rememberSnapFlingBehavior(lazyListState = listState, snapPosition = SnapPosition.Start),
             horizontalArrangement = Arrangement.spacedBy(columnSpacing)) {
-            itemsIndexed(tracks.chunked(3)) { index, column ->
+            itemsIndexed(columns) { index, column ->
                 Column(Modifier.width(columnWidth).testTag("radar-column-$index"),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     column.forEach { track ->
                         RadarTrackRow(track, model, share, homeArtworkViewport, enabled,
-                            active = player.current?.key == track.key,
+                            active = currentKey == track.key,
                             play = { model.playTrack(tracks, track, continuation) })
                     }
                 }

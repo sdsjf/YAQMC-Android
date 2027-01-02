@@ -6,12 +6,20 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import coil3.ImageLoader
 import coil3.decode.DataSource
+import coil3.disk.DiskCache
 import coil3.intercept.Interceptor
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.ErrorResult
 import coil3.request.ImageResult
+import coil3.request.crossfade
 import coil3.size.pxOrElse
+import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.OkHttpClient
+import okio.Path.Companion.toOkioPath
 import org.json.JSONObject
 import org.yaqmc.android.AndroidStartupDiagnostics
 
@@ -51,9 +59,37 @@ internal data class NativeArtwork private constructor(
     }
 }
 
-internal fun newNativeImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
-    .components { add(NativeArtworkInterceptor()) }
-    .build()
+private const val ARTWORK_MEMORY_CACHE_PERCENT = 0.20
+private const val ARTWORK_DISK_CACHE_MAX_BYTES = 100L * 1024L * 1024L
+
+private val sharedArtworkHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+}
+
+internal fun newNativeImageLoader(context: Context): ImageLoader {
+    val appContext = context.applicationContext
+    return ImageLoader.Builder(appContext)
+        .components {
+            add(NativeArtworkInterceptor())
+            add(OkHttpNetworkFetcherFactory(callFactory = { sharedArtworkHttpClient }))
+        }
+        .memoryCache {
+            MemoryCache.Builder()
+                .maxSizePercent(appContext, ARTWORK_MEMORY_CACHE_PERCENT)
+                .build()
+        }
+        .diskCache {
+            DiskCache.Builder()
+                .directory(File(appContext.cacheDir, "image_cache").toOkioPath())
+                .maxSizeBytes(ARTWORK_DISK_CACHE_MAX_BYTES)
+                .build()
+        }
+        .crossfade(200)
+        .build()
+}
 
 /** Only artwork drawn on the current home surface may contribute a completed timing. */
 internal class HomeArtworkViewport(

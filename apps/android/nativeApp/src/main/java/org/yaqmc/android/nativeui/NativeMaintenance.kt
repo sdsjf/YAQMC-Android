@@ -492,3 +492,18 @@ internal fun NativeStartupFailure(app: YaqmcApplication, retry: () -> Unit) {
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun NativeStartupLoading() {
+    MaterialExpressiveTheme(
+        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme(),
+        motionScheme = MotionScheme.expressive(),
+    ) {
+        Surface(Modifier.fillMaxSize().testTag("startup-loading")) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                LoadingIndicator(Modifier.size(48.dp))
+            }
+        }
+    }
+}

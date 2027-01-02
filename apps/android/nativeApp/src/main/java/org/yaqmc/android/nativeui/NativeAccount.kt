@@ -233,8 +233,10 @@ internal fun PlaylistActions(model: NativeViewModel, route: NativeRoute, page: C
     val summaries by model.playlistSummaries.collectAsStateWithLifecycle()
     val pending by model.pendingPlaylists.collectAsStateWithLifecycle()
     val errors by model.playlistErrors.collectAsStateWithLifecycle()
-    val player by model.player.collectAsStateWithLifecycle()
-    val original = page.raw.optJSONObject("summary") ?: if (route.kind == "account-playlist") runCatching { JSONObject(route.playlist) }.getOrNull() else page.raw
+    val currentTrack by model.collectPlayerSlice { it.current }
+    val original = remember(page.raw, route.kind, route.playlist) {
+        page.raw.optJSONObject("summary") ?: if (route.kind == "account-playlist") runCatching { JSONObject(route.playlist) }.getOrNull() else page.raw
+    }
     val summary = summaries[route.id] ?: original ?: return
     val busy = route.id in pending
     val write = account.authenticated && account.providerId == route.providerId && account.profileId == route.profileId && account.capabilities.optBoolean("playlistWrite")
@@ -247,8 +249,8 @@ internal fun PlaylistActions(model: NativeViewModel, route: NativeRoute, page: C
         if (route.kind == "playlist" && summaries[route.id] != null && summary.text("ownership").isNotBlank()) Text(stringResource(NativeModels.ownershipLabel(summary.text("ownership"))))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (summary.canEdit("canRename")) NativeOutlinedButton(enabled = write && !busy, onClick = { draft = summary.text("title"); renaming = true }) { Text(stringResource(R.string.native_rename_playlist)) }
-            if (summary.canEdit("canAddTracks")) NativeOutlinedButton(enabled = write && !busy && player.current?.writable == true, onClick = { player.current?.let { model.mutatePlaylist("add", summary, track = it) } }) { Text(stringResource(R.string.native_add_current)) }
-            if (summary.canEdit("canRemoveTracks")) NativeOutlinedButton(enabled = write && !busy && player.current?.writable == true, onClick = { confirmRemove = player.current }) { Text(stringResource(R.string.native_remove_current)) }
+            if (summary.canEdit("canAddTracks")) NativeOutlinedButton(enabled = write && !busy && currentTrack?.writable == true, onClick = { currentTrack?.let { model.mutatePlaylist("add", summary, track = it) } }) { Text(stringResource(R.string.native_add_current)) }
+            if (summary.canEdit("canRemoveTracks")) NativeOutlinedButton(enabled = write && !busy && currentTrack?.writable == true, onClick = { confirmRemove = currentTrack }) { Text(stringResource(R.string.native_remove_current)) }
             if (summary.canEdit("canDelete")) NativeOutlinedButton(enabled = write && !busy, onClick = { confirmDelete = true }) { Text(stringResource(R.string.native_delete_playlist)) }
             if (summary.text("ownership") != "owned" && (route.providerId == "qqmusic" || write)) {
                 val collected = summary.text("ownership") == "collected"

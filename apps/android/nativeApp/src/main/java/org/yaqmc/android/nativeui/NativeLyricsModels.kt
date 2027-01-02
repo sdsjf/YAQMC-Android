@@ -1,8 +1,10 @@
 package org.yaqmc.android.nativeui
 
+import androidx.compose.runtime.Immutable
 import java.util.Locale
 import org.json.JSONObject
 
+@Immutable
 internal data class LyricLine(
     val start: Long?, val end: Long?, val text: String,
     val translation: String = "", val romanization: String = "", val words: List<LyricWord> = emptyList(),
@@ -22,11 +24,13 @@ internal data class LyricLine(
     }
 }
 
+@Immutable
 internal data class LyricWord(val start: Long, val end: Long, val text: String) {
     fun progress(time: Long): Float = ((time - start).toDouble() / (end - start).coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
 }
 internal data class LyricWordSpan(val start: Int, val end: Int, val word: LyricWord)
 
+@Immutable
 internal data class Lyrics(
     val songId: String = "", val offset: Long = 0, val lines: List<LyricLine> = emptyList(),
     val synchronized: Boolean = true, val wordSynchronized: Boolean = true,
@@ -38,13 +42,67 @@ internal data class Lyrics(
             lines[index].start?.let { next = it }
         }
     }
+    private val timedIndices: IntArray
+    private val timedStarts: LongArray
+    private val canBinarySearch: Boolean
+
+    init {
+        var count = 0
+        for (line in lines) if (line.start != null) count++
+        val indices = IntArray(count)
+        val starts = LongArray(count)
+        var cursor = 0
+        var monotonic = true
+        var previousStart = Long.MIN_VALUE
+        var previousEnd = Long.MIN_VALUE
+        for (index in lines.indices) {
+            val start = lines[index].start ?: continue
+            if (cursor > 0 && (start < previousStart || previousEnd > start)) {
+                monotonic = false
+            }
+            indices[cursor] = index
+            starts[cursor] = start
+            previousStart = start
+            previousEnd = ends[index]
+            cursor++
+        }
+        timedIndices = indices
+        timedStarts = starts
+        canBinarySearch = monotonic
+    }
+
     // The document offset delays lyrics; the user's positive adjustment advances them.
     fun time(position: Long, adjustment: Long = 0): Long = position + adjustment - offset
     fun end(index: Int): Long = ends[index]
     fun activeIndex(position: Long, adjustment: Long = 0): Int {
-        if (!synchronized) return -1
+        if (!synchronized || timedIndices.isEmpty()) return -1
         val time = time(position, adjustment)
-        return lines.indices.firstOrNull { index -> lines[index].start?.let { time >= it && time < end(index) } == true } ?: -1
+        if (!canBinarySearch) {
+            return lines.indices.firstOrNull { index -> lines[index].start?.let { time >= it && time < end(index) } == true } ?: -1
+        }
+        var low = 0
+        var high = timedStarts.lastIndex
+        var candidate = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (timedStarts[mid] <= time) {
+                candidate = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        if (candidate < 0) return -1
+        val targetStart = timedStarts[candidate]
+        while (candidate > 0 && timedStarts[candidate - 1] == targetStart) {
+            candidate--
+        }
+        while (candidate < timedStarts.size && timedStarts[candidate] == targetStart) {
+            val lineIndex = timedIndices[candidate]
+            if (time < end(lineIndex)) return lineIndex
+            candidate++
+        }
+        return -1
     }
     fun seekPosition(index: Int, adjustment: Long = 0): Long? = if (!synchronized) null
         else lines.getOrNull(index)?.start?.let { (it + offset - adjustment).coerceAtLeast(0) }

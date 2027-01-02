@@ -1,21 +1,26 @@
 package org.yaqmc.android.nativeui
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
 import org.json.JSONObject
 import org.yaqmc.android.R
 
+@Immutable
 internal data class QueueItem(val id: String, val track: Track, val index: Int)
 
+@Immutable
 internal data class QualityCapability(val quality: String, val entitlement: String, val resource: String, val client: String) {
     // Unknown rights/resources must remain selectable, just as in the old Android client.
     val unavailable: Boolean get() = entitlement == "denied" || resource == "unavailable" || client == "unsupported"
 }
 
+@Immutable
 internal data class SourceSelection(
     val requested: String = "", val resolved: String = "", val fallback: String = "",
     val preview: Boolean = false, val capabilities: List<QualityCapability> = emptyList(),
 )
 
+@Immutable
 internal data class PlayerState(
     val queue: List<Track> = emptyList(),
     val entryIds: List<String> = emptyList(),
@@ -37,14 +42,32 @@ internal data class PlayerState(
 ) {
     val current: Track? get() = queue.getOrNull(currentIndex)
     val quality: String get() = selection.resolved
-    val authoritative: Boolean get() = entryIds.size == queue.size && entryIds.all(String::isNotBlank) && entryIds.distinct().size == entryIds.size
-    val entries: List<QueueItem> get() = queue.mapIndexed { index, track -> QueueItem(entryIds.getOrNull(index) ?: "legacy:$index:${track.key}", track, index) }
-    val currentEntry: QueueItem? get() = entries.getOrNull(currentIndex)
-    val upcoming: List<QueueItem> get() {
-        val byId = entries.associateBy { it.id }
-        return upcomingIds.distinct().filter { it != currentEntry?.id }.mapNotNull(byId::get)
+    val authoritative: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        entryIds.size == queue.size && entryIds.all(String::isNotBlank) && entryIds.distinct().size == entryIds.size
+    }
+    val entries: List<QueueItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        queue.mapIndexed { index, track -> QueueItem(entryIds.getOrNull(index) ?: "legacy:$index:${track.key}", track, index) }
+    }
+    val currentEntry: QueueItem? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        entries.getOrNull(currentIndex)
+    }
+    val upcoming: List<QueueItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val currentId = currentEntry?.id
+        val byId = HashMap<String, QueueItem>(entries.size)
+        for (entry in entries) byId[entry.id] = entry
+        val seen = HashSet<String>(upcomingIds.size)
+        buildList(upcomingIds.size) {
+            for (id in upcomingIds) {
+                if (id != currentId && seen.add(id)) {
+                    byId[id]?.let(::add)
+                }
+            }
+        }
     }
     val busy: Boolean get() = phase in setOf("loading", "buffering")
+
+    fun withoutTick(): PlayerState =
+        if (position == 0L && sampledAt == 0L) this else copy(position = 0L, sampledAt = 0L)
 }
 
 /** Repeat All is a distinct visual mode even though Core keeps it as a repeat flag. */

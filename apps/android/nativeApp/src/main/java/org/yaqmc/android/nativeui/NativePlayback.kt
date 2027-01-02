@@ -45,7 +45,10 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
@@ -77,6 +80,16 @@ internal fun PlaybackModeControl(player: PlayerState, model: NativeViewModel, mo
     }
 }
 
+private fun <T> NativeViewModel.playerSlice(selector: (PlayerState) -> T): Pair<Flow<T>, T> =
+    player.map(selector).distinctUntilChanged() to selector(player.value)
+
+/** Observes a derived [PlayerState] slice; [selector] should be stateless. */
+@Composable
+internal fun <T> NativeViewModel.collectPlayerSlice(selector: (PlayerState) -> T): State<T> {
+    val (flow, initial) = remember(this) { playerSlice(selector) }
+    return flow.collectAsStateWithLifecycle(initialValue = initial)
+}
+
 @Composable
 internal fun MiniPlayer(
     model: NativeViewModel,
@@ -86,7 +99,7 @@ internal fun MiniPlayer(
     movingCover: coil3.Image? = null,
     contentModifier: Modifier = Modifier,
 ) {
-    val player by model.player.collectAsStateWithLifecycle()
+    val player by model.collectPlayerSlice { it.withoutTick() }
     val current = player.current ?: return
     val scope = rememberCoroutineScope()
     val swipeOffset = remember { Animatable(0f) }
@@ -225,11 +238,23 @@ internal fun MiniPlayer(
                     Transport(NativeIcons.ListMusic, stringResource(R.string.native_queue)) { model.openQueue() }
                     TrackMenu(current, model, share, playbackOptions = true)
                 }
-                if (player.busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
-                else LinearWavyProgressIndicator(progress = { (player.position.toFloat() / player.duration.coerceAtLeast(1)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                MiniPlayerProgress(model, player.busy)
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgress(model: NativeViewModel, busy: Boolean) {
+    if (busy) {
+        LinearWavyProgressIndicator(Modifier.fillMaxWidth())
+        return
+    }
+    val progress by model.collectPlayerSlice { it.position to it.duration }
+    LinearWavyProgressIndicator(
+        progress = { (progress.first.toFloat() / progress.second.coerceAtLeast(1)).coerceIn(0f, 1f) },
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
@@ -328,78 +353,120 @@ internal fun TrackMenu(track: Track, model: NativeViewModel, share: (Track) -> U
     var menu by remember(track.key, queueEntry?.id) { mutableStateOf(false) }
     var qualityDialog by remember(track.key) { mutableStateOf(false) }
     var sleepDialog by remember { mutableStateOf(false) }
+    Box {
+        NativeIconButton(onClick = { menu = true }, size = NativeIconButtonSize.Small,
+            modifier = if (queueEntry != null) Modifier.testTag("queue-menu-${queueEntry.id}") else Modifier) {
+            Icon(NativeIcons.EllipsisVertical, stringResource(R.string.native_more_track, track.title.ifBlank { stringResource(R.string.native_unknown_song) }))
+        }
+        if (menu) {
+            TrackMenuDropdown(
+                track = track,
+                model = model,
+                share = share,
+                queueEntry = queueEntry,
+                playbackOptions = playbackOptions,
+                presetLayout = presetLayout,
+                showSleepTimer = showSleepTimer,
+                onDismiss = { menu = false },
+                onOpenQuality = { qualityDialog = true },
+                onOpenSleepTimer = { sleepDialog = true },
+            )
+        }
+    }
+    if (sleepDialog) SleepTimerDialog(model.core) { sleepDialog = false }
+    if (qualityDialog) TrackQualityDialog(model) { qualityDialog = false }
+}
+
+@Composable
+private fun TrackMenuDropdown(
+    track: Track,
+    model: NativeViewModel,
+    share: (Track) -> Unit,
+    queueEntry: QueueItem?,
+    playbackOptions: Boolean,
+    presetLayout: (() -> Unit)?,
+    showSleepTimer: Boolean,
+    onDismiss: () -> Unit,
+    onOpenQuality: () -> Unit,
+    onOpenSleepTimer: () -> Unit,
+) {
     val account by model.account.collectAsStateWithLifecycle()
     val favorites by model.favorites.collectAsStateWithLifecycle()
     val pending by model.pendingFavorites.collectAsStateWithLifecycle()
-    val player by model.player.collectAsStateWithLifecycle()
+    val player by model.collectPlayerSlice { it.withoutTick() }
     val queueBusy by model.queueBusy.collectAsStateWithLifecycle()
     val qualityBusy by model.qualityBusy.collectAsStateWithLifecycle()
     val favorite = favorites[track.key] ?: track.favorite
     val available = track.providerId == "qqmusic"
     val supportsAccount = available
     val isCurrent = queueEntry != null && queueEntry.id == player.currentEntry?.id
-    Box {
-        NativeIconButton(onClick = { menu = true }, size = NativeIconButtonSize.Small,
-            modifier = if (queueEntry != null) Modifier.testTag("queue-menu-${queueEntry.id}") else Modifier) {
-            Icon(NativeIcons.EllipsisVertical, stringResource(R.string.native_more_track, track.title.ifBlank { stringResource(R.string.native_unknown_song) }))
-        }
-        val entries = mutableListOf<TrackMenuEntry>()
-        fun add(label: String, enabled: Boolean = true, tag: String = "", icon: androidx.compose.ui.graphics.vector.ImageVector? = null, click: () -> Unit) {
-            entries += TrackMenuEntry(label, enabled, tag, icon) { menu = false; click() }
-        }
-        if (presetLayout != null) {
-            add(stringResource(R.string.native_lyric_settings), icon = NativeIcons.Lyrics) { model.navigate(NativeRoute("lyric-settings")) }
-            add(stringResource(R.string.native_player_preset_layout), tag = "player-preset-layout", icon = NativeIcons.PresetLayout) { presetLayout() }
-        }
-        if (playbackOptions) {
-            add(stringResource(R.string.native_select_quality), enabled = available && !qualityBusy, icon = NativeIcons.HighQuality) { qualityDialog = true }
-        }
-        if (showSleepTimer) add(stringResource(R.string.native_sleep_timer), tag = "player-sleep-timer", icon = NativeIcons.Bedtime) { sleepDialog = true }
-        if (queueEntry != null && !isCurrent) {
-            add(stringResource(R.string.native_play_immediately), enabled = available, icon = NativeIcons.Play) { model.playQueueEntry(queueEntry.id) }
-            add(stringResource(R.string.native_play_next), enabled = available && player.authoritative && !queueBusy, icon = NativeIcons.ArrowRight) { model.playNextQueueEntry(queueEntry.id) }
-            for ((direction, label) in listOf(-1 to R.string.native_move_up, 1 to R.string.native_move_down)) {
-                val target = player.entries.getOrNull(queueEntry.index + direction)
-                add(stringResource(label), enabled = target != null && player.authoritative && !queueBusy,
-                    icon = if (direction < 0) NativeIcons.ChevronUp else NativeIcons.ChevronDown) {
-                    target?.let { model.moveQueueEntry(queueEntry.id, it.id) }
-                }
-            }
-        }
-        if (queueEntry == null && (!playbackOptions || presetLayout != null)) {
-            add(stringResource(R.string.native_add_queue), enabled = available, icon = NativeIcons.Plus) { model.command("player_add_to_queue", JSONObject().put("track", track.json)) }
-        }
-        if (supportsAccount) {
-            add(stringResource(if (track.key in pending) R.string.native_working else if (favorite) R.string.native_unfavorite else R.string.native_favorite),
-                enabled = track.key !in pending && (!account.authenticated || account.canFavorite(track)),
-                icon = if (favorite) NativeIcons.HeartFilled else NativeIcons.Heart) { model.favorite(track) }
-            add(stringResource(R.string.native_add_playlist), enabled = !account.authenticated || account.canWrite(track), icon = NativeIcons.CirclePlus) { model.openPicker(track) }
-        }
-        add(stringResource(R.string.native_song_details), enabled = available, icon = NativeIcons.Info) { model.openTrack(track) }
-        if (available) {
-            add(stringResource(R.string.native_comments), icon = NativeIcons.Send) {
-                model.navigate(NativeRoute("comments", track.json.optJSONObject("provider")?.text("trackId")?.takeIf(String::isNotBlank) ?: track.id,
-                    query = track.title, providerId = track.providerId, profileId = track.profileId))
-            }
-        }
-        add(stringResource(R.string.native_share), enabled = available, icon = NativeIcons.Share2) { share(track) }
-        if (queueEntry != null && !isCurrent) {
-            add(stringResource(R.string.native_remove_queue), enabled = player.authoritative && !queueBusy, icon = NativeIcons.Trash2) { model.removeQueueEntry(queueEntry.id) }
-        }
-        NativeMenuPopup(menu, { menu = false }) {
-            NativeMenuGroup(0, 1) {
-                entries.forEachIndexed { index, entry ->
-                    NativeMenuItem(entry.label, entry.onClick, index, entries.size, enabled = entry.enabled,
-                        modifier = if (entry.tag.isBlank()) Modifier else Modifier.testTag(entry.tag),
-                        leadingIcon = entry.icon?.let { icon -> { Icon(icon, null, Modifier.size(MenuDefaults.LeadingIconSize)) } })
-                }
+    val entries = mutableListOf<TrackMenuEntry>()
+    fun add(label: String, enabled: Boolean = true, tag: String = "", icon: androidx.compose.ui.graphics.vector.ImageVector? = null, click: () -> Unit) {
+        entries += TrackMenuEntry(label, enabled, tag, icon) { onDismiss(); click() }
+    }
+    if (presetLayout != null) {
+        add(stringResource(R.string.native_lyric_settings), icon = NativeIcons.Lyrics) { model.navigate(NativeRoute("lyric-settings")) }
+        add(stringResource(R.string.native_player_preset_layout), tag = "player-preset-layout", icon = NativeIcons.PresetLayout) { presetLayout() }
+    }
+    if (playbackOptions) {
+        add(stringResource(R.string.native_select_quality), enabled = available && !qualityBusy, icon = NativeIcons.HighQuality) { onOpenQuality() }
+    }
+    if (showSleepTimer) add(stringResource(R.string.native_sleep_timer), tag = "player-sleep-timer", icon = NativeIcons.Bedtime) { onOpenSleepTimer() }
+    if (queueEntry != null && !isCurrent) {
+        add(stringResource(R.string.native_play_immediately), enabled = available, icon = NativeIcons.Play) { model.playQueueEntry(queueEntry.id) }
+        add(stringResource(R.string.native_play_next), enabled = available && player.authoritative && !queueBusy, icon = NativeIcons.ArrowRight) { model.playNextQueueEntry(queueEntry.id) }
+        for ((direction, label) in listOf(-1 to R.string.native_move_up, 1 to R.string.native_move_down)) {
+            val target = player.entries.getOrNull(queueEntry.index + direction)
+            add(stringResource(label), enabled = target != null && player.authoritative && !queueBusy,
+                icon = if (direction < 0) NativeIcons.ChevronUp else NativeIcons.ChevronDown) {
+                target?.let { model.moveQueueEntry(queueEntry.id, it.id) }
             }
         }
     }
-    if (sleepDialog) SleepTimerDialog(model.core) { sleepDialog = false }
-    if (qualityDialog) NativeAlertDialog(onDismissRequest = { qualityDialog = false }, title = { Text(stringResource(R.string.native_select_quality)) },
-        text = { Column(Modifier.verticalScroll(rememberScrollState())) { QualityChoices(player.selection.requested, player.selection) { qualityDialog = false; model.changeQuality(it, current = true) } } },
-        confirmButton = { NativeTextButton(onClick = { qualityDialog = false }) { Text(stringResource(R.string.native_cancel)) } })
+    if (queueEntry == null && (!playbackOptions || presetLayout != null)) {
+        add(stringResource(R.string.native_add_queue), enabled = available, icon = NativeIcons.Plus) { model.command("player_add_to_queue", JSONObject().put("track", track.json)) }
+    }
+    if (supportsAccount) {
+        add(stringResource(if (track.key in pending) R.string.native_working else if (favorite) R.string.native_unfavorite else R.string.native_favorite),
+            enabled = track.key !in pending && (!account.authenticated || account.canFavorite(track)),
+            icon = if (favorite) NativeIcons.HeartFilled else NativeIcons.Heart) { model.favorite(track) }
+        add(stringResource(R.string.native_add_playlist), enabled = !account.authenticated || account.canWrite(track), icon = NativeIcons.CirclePlus) { model.openPicker(track) }
+    }
+    add(stringResource(R.string.native_song_details), enabled = available, icon = NativeIcons.Info) { model.openTrack(track) }
+    if (available) {
+        add(stringResource(R.string.native_comments), icon = NativeIcons.Send) {
+            model.navigate(NativeRoute("comments", track.json.optJSONObject("provider")?.text("trackId")?.takeIf(String::isNotBlank) ?: track.id,
+                query = track.title, providerId = track.providerId, profileId = track.profileId))
+        }
+    }
+    add(stringResource(R.string.native_share), enabled = available, icon = NativeIcons.Share2) { share(track) }
+    if (queueEntry != null && !isCurrent) {
+        add(stringResource(R.string.native_remove_queue), enabled = player.authoritative && !queueBusy, icon = NativeIcons.Trash2) { model.removeQueueEntry(queueEntry.id) }
+    }
+    NativeMenuPopup(true, onDismiss) {
+        NativeMenuGroup(0, 1) {
+            entries.forEachIndexed { index, entry ->
+                NativeMenuItem(entry.label, entry.onClick, index, entries.size, enabled = entry.enabled,
+                    modifier = if (entry.tag.isBlank()) Modifier else Modifier.testTag(entry.tag),
+                    leadingIcon = entry.icon?.let { icon -> { Icon(icon, null, Modifier.size(MenuDefaults.LeadingIconSize)) } })
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackQualityDialog(model: NativeViewModel, onDismiss: () -> Unit) {
+    val selection by model.collectPlayerSlice { it.selection }
+    NativeAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.native_select_quality)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                QualityChoices(selection.requested, selection) { onDismiss(); model.changeQuality(it, current = true) }
+            }
+        },
+        confirmButton = { NativeTextButton(onClick = onDismiss) { Text(stringResource(R.string.native_cancel)) } },
+    )
 }
 
 @Composable
@@ -415,12 +482,12 @@ internal fun SongShareDialog(track: Track, close: () -> Unit, share: (Track, Son
 @Composable
 internal fun QueueSheet(model: NativeViewModel, share: (Track) -> Unit, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val player by model.player.collectAsStateWithLifecycle()
+    val queueSize by model.collectPlayerSlice { it.queue.size }
     val sheetHeight = (LocalConfiguration.current.screenHeightDp / 2).dp
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 1f)) {
         Column(Modifier.fillMaxWidth().height(sheetHeight).testTag("queue-surface")) {
-            Text(stringResource(R.string.native_queue_count, player.queue.size),
+            Text(stringResource(R.string.native_queue_count, queueSize),
                 Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp),
                 style = MaterialTheme.typography.titleLarge)
             Queue(model, share, Modifier.weight(1f).fillMaxWidth())
@@ -430,7 +497,7 @@ internal fun QueueSheet(model: NativeViewModel, share: (Track) -> Unit, onDismis
 
 @Composable
 internal fun Queue(model: NativeViewModel, share: (Track) -> Unit, modifier: Modifier = Modifier) {
-    val player by model.player.collectAsStateWithLifecycle()
+    val player by model.collectPlayerSlice { it.withoutTick() }
     val latest by rememberUpdatedState(player)
     val busy by model.queueBusy.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
@@ -536,9 +603,41 @@ private fun QueueRow(entry: QueueItem, model: NativeViewModel, share: (Track) ->
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PresetProgressSection(model: NativeViewModel, entryId: String?, trackKey: String?, duration: Long) {
+    val position by model.collectPlayerSlice { it.position }
+    val progressLabel = stringResource(R.string.native_progress)
+    var seeking by remember(entryId, trackKey) { mutableStateOf<Float?>(null) }
+    val sliderState = remember(duration) {
+        SliderState(
+            value = seeking ?: position.coerceIn(0, duration).toFloat(),
+            steps = 0,
+            trackRange = 0f..duration.coerceAtLeast(1).toFloat(),
+        )
+    }
+    LaunchedEffect(seeking, position, duration) {
+        if (seeking == null) sliderState.value = position.coerceIn(0, duration).toFloat()
+    }
+    Slider(
+        state = sliderState,
+        onValueChange = { seeking = it; sliderState.value = it },
+        enabled = duration > 0,
+        onValueChangeFinished = {
+            seeking?.let { model.command("player_seek", JSONObject().put("positionMs", it.toLong())) }
+            seeking = null
+        },
+        modifier = Modifier.semantics { contentDescription = progressLabel },
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(formatTime(seeking?.toLong() ?: position))
+        Text(formatTime(duration))
+    }
+}
+
 @Composable
 internal fun PresetNowPlaying(model: NativeViewModel, share: (Track) -> Unit) {
-    val player by model.player.collectAsStateWithLifecycle()
+    val player by model.collectPlayerSlice { it.withoutTick() }
     val lyrics by model.lyrics.collectAsStateWithLifecycle()
     val qualityBusy by model.qualityBusy.collectAsStateWithLifecycle()
     val account by model.account.collectAsStateWithLifecycle()
@@ -548,10 +647,8 @@ internal fun PresetNowPlaying(model: NativeViewModel, share: (Track) -> Unit) {
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val preset = preferences.lyricPresets.current()
     val available = track?.providerId == "qqmusic"
-    val lyricClock = rememberLyricClock(player)
     val wide = LocalConfiguration.current.screenWidthDp >= 600
     if (track == null) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(stringResource(R.string.native_select_song)) }; return }
-    val progressLabel = stringResource(R.string.native_progress)
     val controls: @Composable () -> Unit = {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val controlsWidth = (maxWidth - 32.dp).coerceAtLeast(0.dp)
@@ -593,19 +690,7 @@ internal fun PresetNowPlaying(model: NativeViewModel, share: (Track) -> Unit) {
             Column(Modifier.nativeTransportTransform(preset, controlsWidth)
                 .zIndex(1f).testTag("player-transport"), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            var seeking by remember(player.currentEntry?.id, track.key) { mutableStateOf<Float?>(null) }
-            val sliderState = remember(player.duration) {
-                SliderState(value = seeking ?: player.position.coerceIn(0, player.duration).toFloat(), steps = 0,
-                    trackRange = 0f..player.duration.coerceAtLeast(1).toFloat())
-            }
-            LaunchedEffect(seeking, player.position, player.duration) {
-                if (seeking == null) sliderState.value = player.position.coerceIn(0, player.duration).toFloat()
-            }
-            Slider(state = sliderState, onValueChange = { seeking = it; sliderState.value = it }, enabled = player.duration > 0,
-                onValueChangeFinished = {
-                    seeking?.let { model.command("player_seek", JSONObject().put("positionMs", it.toLong())) }; seeking = null
-                }, modifier = Modifier.semantics { contentDescription = progressLabel })
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(formatTime(seeking?.toLong() ?: player.position)); Text(formatTime(player.duration)) }
+            PresetProgressSection(model, player.currentEntry?.id, track.key, player.duration)
             FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                 Transport(NativeIcons.SkipBack, stringResource(R.string.native_previous)) { model.command("player_previous") }
                 NativeFilledTonalButton(onClick = { model.command("player_toggle") }) { Text(stringResource(if (player.playing) R.string.native_pause else R.string.native_play)) }
@@ -638,8 +723,15 @@ internal fun PresetNowPlaying(model: NativeViewModel, share: (Track) -> Unit) {
     }
     val lyricSeek: (Long) -> Unit = { model.command("player_seek", JSONObject().put("positionMs", it)) }
     NativeLyricLayout(preset, wide, Modifier.testTag("player-layout-${preset.layout}"), controls) { modifier ->
-        LyricList(lyrics, lyricClock, preferences.lyrics, lyricSeek, modifier,
-            playing = player.playing && player.phase == "playing")
+        LyricList(
+            lyrics = lyrics,
+            playerFlow = model.player,
+            settings = preferences.lyrics,
+            seek = lyricSeek,
+            modifier = modifier,
+            playing = player.playing && player.phase == "playing",
+            active = true,
+        )
     }
 }
 

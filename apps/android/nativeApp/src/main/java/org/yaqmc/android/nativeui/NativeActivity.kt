@@ -9,12 +9,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import org.json.JSONObject
 import org.yaqmc.android.OAuthActivity
 import org.yaqmc.android.YaqmcApplication
+import org.yaqmc.android.core.CoreInitState
 import org.yaqmc.android.core.CoreManager
 import org.yaqmc.android.core.DeepLinkInbox
 import org.yaqmc.android.core.DeepLinkManager
@@ -28,7 +32,8 @@ class NativeActivity : ComponentActivity() {
     private val deepLinks = DeepLinkManager()
     private var links: AutoCloseable? = null
     private var shareJob: Job? = null
-    private var startupFailed = false
+    private var appMounted = false
+    private var started = false
     private val oauth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         model.finishOAuth(if (it.resultCode == Activity.RESULT_OK) it.data?.dataString else null,
             if (it.resultCode == Activity.RESULT_OK) it.data?.getStringExtra(OAuthActivity.EXTRA_BROWSER_SESSION_COOKIES) else null)
@@ -38,53 +43,76 @@ class NativeActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as? YaqmcApplication
-        if (app?.startupDiagnostics?.coreFailure != null) {
-            startupFailed = true
+        if (app == null) {
+            mountApp()
             setContent {
-                NativeStartupFailure(app) {
-                    app.initializeCore()
-                    recreate()
-                }
+                NativeApp(model, login = ::login, share = ::share, reportDrawn = {
+                    reportFullyDrawn()
+                })
             }
             return
         }
+        setContent {
+            val initState by CoreManager.initState.collectAsStateWithLifecycle()
+            when (initState) {
+                is CoreInitState.Failed -> {
+                    NativeStartupFailure(app) {
+                        app.initializeCoreAsync()
+                    }
+                }
+                is CoreInitState.Ready -> {
+                    LaunchedEffect(Unit) { mountApp() }
+                    NativeApp(model, login = ::login, share = ::share, reportDrawn = {
+                        app.startupDiagnostics.firstPageDrawn()
+                        reportFullyDrawn()
+                    }, startupDiagnostics = app.startupDiagnostics)
+                }
+                CoreInitState.Idle, CoreInitState.Initializing -> {
+                    NativeStartupLoading()
+                }
+            }
+        }
+    }
+
+    private fun mountApp() {
+        if (appMounted) return
+        appMounted = true
         deepLinks.accept(intent)
         links = DeepLinkInbox.subscribe { target ->
             lifecycleScope.launch {
                 model.navigate(NativeRoute("song", target.entityId, providerId = target.providerId, profileId = target.profileId))
             }
         }
-        setContent {
-            NativeApp(model, login = ::login, share = ::share, reportDrawn = {
-                app?.startupDiagnostics?.firstPageDrawn()
-                reportFullyDrawn()
-            }, startupDiagnostics = app?.startupDiagnostics)
+        if (started) {
+            PlaybackService.ensureStarted(this)
+            model.observe()
         }
     }
 
     override fun onStart() {
         super.onStart()
-        if (startupFailed) return
+        started = true
+        if (!appMounted) return
         PlaybackService.ensureStarted(this)
         model.observe()
     }
     override fun onResume() {
         super.onResume()
-        if (!startupFailed) {
-            MobileLoginOwner.lifecycle("foreground")
-            CoreManager.setLifecycle("foreground")
-        }
+        MobileLoginOwner.lifecycle("foreground")
+        CoreManager.setLifecycle("foreground")
     }
     override fun onPause() {
-        if (!startupFailed) {
-            CoreManager.setLifecycle("background")
-            MobileLoginOwner.lifecycle("background")
-        }
+        CoreManager.setLifecycle("background")
+        MobileLoginOwner.lifecycle("background")
         super.onPause()
     }
-    override fun onStop() { if (!startupFailed) model.stopObserving(); super.onStop() }
+    override fun onStop() {
+        started = false
+        if (appMounted) model.stopObserving()
+        super.onStop()
+    }
     override fun onDestroy() { shareJob?.cancel(); links?.close(); super.onDestroy() }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (!startupFailed) deepLinks.accept(intent) }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); if (appMounted) deepLinks.accept(intent) }
 
     private fun login(method: String) {
         model.startLogin(method,

@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
 import android.app.Activity
+import android.os.Build
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,23 +43,70 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.yaqmc.android.R
 
+internal data class DisplayModeSpec(
+    val modeId: Int,
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val refreshRate: Float,
+)
+
+internal fun selectHighRefreshModeId(
+    current: DisplayModeSpec?,
+    supported: List<DisplayModeSpec>,
+): Int? {
+    if (supported.isEmpty()) return null
+    val candidates = if (current != null) {
+        supported.filter {
+            it.physicalWidth == current.physicalWidth &&
+                it.physicalHeight == current.physicalHeight
+        }
+    } else {
+        val resolutions = supported.map { it.physicalWidth to it.physicalHeight }.distinct()
+        if (resolutions.size == 1) supported else emptyList()
+    }
+    if (candidates.isEmpty()) return null
+    val preferred = candidates
+        .filter { it.refreshRate in 115f..130f }
+        .maxByOrNull { it.refreshRate }
+        ?: candidates.maxByOrNull { it.refreshRate }
+    return preferred?.modeId
+}
+
+internal fun shouldRequestHighRefresh(
+    lyricsVisible: Boolean,
+    playing: Boolean,
+    phase: String,
+): Boolean = lyricsVisible && playing && phase == "playing"
+
 /**
  * Some panels render apps at a fraction of the selected display mode (on ColorOS the 90 Hz mode
  * renders 45 fps, while the 120 Hz mode renders 60 fps). The adaptive refresh policy then holds
  * the lyric scroll animation at 45 fps no matter how smooth its curve is, so ask for the 120 Hz
- * tier while the player is on screen and restore the previous mode when it leaves.
+ * tier while the lyric view is actively playing and restore the previous mode otherwise.
  */
 @Composable
-private fun PlayerHighRefresh() {
+private fun PlayerHighRefresh(enabled: Boolean) {
+    if (!enabled) return
     val view = LocalView.current
     DisposableEffect(view) {
-        val window = (view.context as? Activity)?.window
+        val activity = view.context as? Activity
+        val window = activity?.window
         val previous = window?.attributes?.preferredDisplayModeId ?: 0
-        val modes = window?.windowManager?.defaultDisplay?.supportedModes.orEmpty()
-        val mode = modes.filter { it.refreshRate in 115f..130f }.maxByOrNull { it.refreshRate }
-            ?: modes.maxByOrNull { it.refreshRate }
-        if (window != null && mode != null && mode.modeId != previous) {
-            window.attributes = window.attributes.apply { preferredDisplayModeId = mode.modeId }
+        val display = view.display ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity?.display
+        } else {
+            @Suppress("DEPRECATION")
+            window?.windowManager?.defaultDisplay
+        }
+        val currentSpec = display?.mode?.let {
+            DisplayModeSpec(it.modeId, it.physicalWidth, it.physicalHeight, it.refreshRate)
+        }
+        val supportedSpecs = display?.supportedModes.orEmpty().map {
+            DisplayModeSpec(it.modeId, it.physicalWidth, it.physicalHeight, it.refreshRate)
+        }
+        val modeId = selectHighRefreshModeId(currentSpec, supportedSpecs)
+        if (window != null && modeId != null && modeId != previous) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = modeId }
         }
         onDispose {
             if (window != null && window.attributes.preferredDisplayModeId != previous) {
@@ -76,11 +124,11 @@ internal fun NowPlaying(
     sharedArtwork: (@Composable (Track) -> Modifier)? = null,
     movingCover: coil3.Image? = null,
 ) {
-    val player by model.player.collectAsStateWithLifecycle()
+    val player by model.collectPlayerSlice { it.withoutTick() }
     val lyrics by model.lyrics.collectAsStateWithLifecycle()
     val preferences by model.preferences.collectAsStateWithLifecycle()
-    val clock = rememberLyricClock(player)
-    PlayerHighRefresh()
+    val lyricsVisible = presetLayout || pager.currentPage == 1 || pager.targetPage == 1
+    PlayerHighRefresh(enabled = shouldRequestHighRefresh(lyricsVisible, player.playing, player.phase))
     val track = player.current
     val scope = rememberCoroutineScope()
     val selectPage: (Int) -> Unit = { index ->
@@ -122,10 +170,17 @@ internal fun NowPlaying(
                         }
                         val lyricPane: @Composable (Modifier) -> Unit = { modifier ->
                             Box(modifier.clipToBounds()) {
-                                LyricList(lyrics, clock, preferences.lyrics,
-                                    { model.command("player_seek", JSONObject().put("positionMs", it)) },
-                                    Modifier.fillMaxSize(), baseSize = 30f, fadeEdges = true,
-                                    playing = player.playing && player.phase == "playing")
+                                LyricList(
+                                    lyrics = lyrics,
+                                    playerFlow = model.player,
+                                    settings = preferences.lyrics,
+                                    seek = { model.command("player_seek", JSONObject().put("positionMs", it)) },
+                                    modifier = Modifier.fillMaxSize(),
+                                    baseSize = 30f,
+                                    fadeEdges = true,
+                                    playing = player.playing && player.phase == "playing",
+                                    active = lyricsVisible,
+                                )
                             }
                         }
                         if (landscape) {
@@ -164,7 +219,7 @@ internal fun NowPlaying(
                             // Metadata can scroll at large font sizes; playback controls keep their position.
                             Column(Modifier.heightIn(max = availableHeight * 0.38f).verticalScroll(rememberScrollState()).testTag("player-main-controls")) {
                                 PlayerSongInfo(track, player, model)
-                                PlayerLyricTeaser(lyrics, clock, preferences.lyrics) { selectPage(1) }
+                                PlayerLyricTeaser(lyrics, model, preferences.lyrics) { selectPage(1) }
                             }
                             Spacer(Modifier.height(16.dp))
                             PlayerControls(player, model)
@@ -293,11 +348,12 @@ private fun PlayerFavorite(track: Track, model: NativeViewModel) {
 }
 
 @Composable
-private fun PlayerLyricTeaser(lyrics: Lyrics, clock: State<Long>, settings: NativeLyricPreferences, showLyrics: () -> Unit) {
-    val line by remember(lyrics, clock, settings.timingOffsetMs) { derivedStateOf {
-        lyrics.lines.getOrNull(lyrics.activeIndex(clock.value, settings.timingOffsetMs))?.text
+private fun PlayerLyricTeaser(lyrics: Lyrics, model: NativeViewModel, settings: NativeLyricPreferences, showLyrics: () -> Unit) {
+    val position by model.collectPlayerSlice { it.position }
+    val line = remember(lyrics, position, settings.timingOffsetMs) {
+        lyrics.lines.getOrNull(lyrics.activeIndex(position, settings.timingOffsetMs))?.text
             ?: lyrics.lines.firstOrNull()?.text
-    } }
+    }
     NativeTextButton(onClick = showLyrics, contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.fillMaxWidth().testTag("player-lyric-teaser")) {
         Text(line ?: stringResource(R.string.native_player_show_lyrics), Modifier.fillMaxWidth(), maxLines = 1,
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
@@ -307,25 +363,40 @@ private fun PlayerLyricTeaser(lyrics: Lyrics, clock: State<Long>, settings: Nati
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlayerControls(player: PlayerState, model: NativeViewModel, modifier: Modifier = Modifier, compact: Boolean = false) {
-    var seeking by remember(player.currentEntry?.id, player.current?.key) { mutableStateOf<Float?>(null) }
-    val qualityBusy by model.qualityBusy.collectAsStateWithLifecycle()
+private fun PlayerProgressSection(model: NativeViewModel, entryId: String?, trackKey: String?, duration: Long) {
+    val position by model.collectPlayerSlice { it.position }
+    var seeking by remember(entryId, trackKey) { mutableStateOf<Float?>(null) }
     val progressLabel = stringResource(R.string.native_progress)
+    val sliderState = rememberSliderState(
+        seeking ?: position.coerceIn(0, duration).toFloat(),
+        0,
+        0f..duration.coerceAtLeast(1).toFloat(),
+    )
+    LaunchedEffect(seeking, position, duration) {
+        if (seeking == null) sliderState.value = position.coerceIn(0, duration).toFloat()
+    }
+    Slider(
+        state = sliderState,
+        onValueChange = { seeking = it; sliderState.value = it },
+        enabled = duration > 0,
+        onValueChangeFinished = {
+            seeking?.let { model.command("player_seek", JSONObject().put("positionMs", it.toLong())) }
+            seeking = null
+        },
+        modifier = Modifier.fillMaxWidth().height(48.dp).semantics { contentDescription = progressLabel }.testTag("player-progress"),
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(formatTime(seeking?.toLong() ?: position), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+        Text(formatTime(duration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlayerControls(player: PlayerState, model: NativeViewModel, modifier: Modifier = Modifier, compact: Boolean = false) {
+    val qualityBusy by model.qualityBusy.collectAsStateWithLifecycle()
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val sliderState = rememberSliderState(
-            seeking ?: player.position.coerceIn(0, player.duration).toFloat(), 0,
-            0f..player.duration.coerceAtLeast(1).toFloat(),
-        )
-        LaunchedEffect(seeking, player.position, player.duration) {
-            if (seeking == null) sliderState.value = player.position.coerceIn(0, player.duration).toFloat()
-        }
-        Slider(state = sliderState, onValueChange = { seeking = it; sliderState.value = it }, enabled = player.duration > 0,
-            onValueChangeFinished = { seeking?.let { model.command("player_seek", JSONObject().put("positionMs", it.toLong())) }; seeking = null },
-            modifier = Modifier.fillMaxWidth().height(48.dp).semantics { contentDescription = progressLabel }.testTag("player-progress"))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatTime(seeking?.toLong() ?: player.position), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
-            Text(formatTime(player.duration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f))
-        }
+        PlayerProgressSection(model, player.currentEntry?.id, player.current?.key, player.duration)
         Row(Modifier.fillMaxWidth().padding(top = if (compact) 4.dp else 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             PlaybackModeControl(player, model)
             val transport = NativeIconButtonSize.Medium

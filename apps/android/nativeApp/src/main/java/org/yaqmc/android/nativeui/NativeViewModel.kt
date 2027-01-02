@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.FileProvider
+import coil3.SingletonImageLoader
 import java.io.File
 import org.yaqmc.android.BuildConfig
 import org.yaqmc.android.update.AndroidUpdateChecker
@@ -13,8 +14,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -32,8 +35,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaqmc.android.core.CoreManager
+import org.yaqmc.android.core.CorePlayerSnapshotBus
+import org.yaqmc.android.core.LyricsCacheKey
 import org.yaqmc.android.core.MobileLoginOwner
 import org.yaqmc.android.core.MobileLoginPolicy
+import org.yaqmc.android.core.ParsedPlayerSnapshot
+import org.yaqmc.android.core.SharedLyricsCache
 import org.yaqmc.android.R
 import org.yaqmc.android.DIAGNOSTIC_DESCRIPTION_MAX_BYTES
 import org.yaqmc.android.DiagnosticUploadHttpError
@@ -45,6 +52,14 @@ private val NativeRoute.usesQqHome: Boolean
     get() = providerId == "qqmusic" && (kind == "home" || (kind == "search" && query.isBlank()))
 private data class NativeRootState(val route: NativeRoute, val backStack: List<NativeRoute>)
 internal data class PageState(val page: CatalogPage = CatalogPage(titleFor("home")), val loading: Boolean = false, val error: NativeText? = null, val loadingMore: Boolean = false, val moreError: NativeText? = null, val loaded: Boolean = false)
+
+internal data class FileShareSpec(val mimeType: String, val sendFlags: Int, val chooserFlags: Int)
+
+internal fun fileShareSpec(mimeType: String): FileShareSpec = FileShareSpec(
+    mimeType = mimeType,
+    sendFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION,
+    chooserFlags = Intent.FLAG_ACTIVITY_NEW_TASK,
+)
 
 private val AccountUi.restoreNeedsRetry: Boolean
     get() = state == "secure-store-unavailable" || (state == "network-error" && attempt.isBlank())
@@ -64,6 +79,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     },
     private val uploadDiagnostics: (suspend (File, String, (Int) -> Unit) -> String)? = null,
     private val checkUpstreamUpdate: () -> AndroidUpdateResult = { AndroidUpdateResult.NotAvailable },
+    private val lyricsCache: SharedLyricsCache = SharedLyricsCache(),
 ) : AndroidViewModel(application), CoreManager.Callback {
     val supportsDiagnosticUpload: Boolean get() = uploadDiagnostics != null
     constructor(application: Application) : this(
@@ -75,6 +91,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 AndroidUpdateChecker.UPSTREAM_REPOSITORY,
             ).check()
         },
+        lyricsCache = SharedLyricsCache.shared,
     )
     private val _route = MutableStateFlow(NativeRoute())
     val route = _route.asStateFlow()
@@ -116,6 +133,8 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     private var officialStatisticsJob: Job? = null
     private val _playReport = MutableStateFlow(NativePlayReportState())
     val playReport = _playReport.asStateFlow()
+    private val _recentPlayReport = MutableStateFlow(NativePlayReportState())
+    val recentPlayReport = _recentPlayReport.asStateFlow()
     private val _diagnostics = MutableStateFlow(NativeDiagnosticsState())
     val diagnostics = _diagnostics.asStateFlow()
     private val _diagnosticUpload = MutableStateFlow(NativeDiagnosticUploadState())
@@ -140,7 +159,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     private val backStack = mutableListOf<NativeRoute>()
     private var pageJob: Job? = null
     private var pageNumber = 1
-    private val pageCache = linkedMapOf<NativeRoute, Pair<CatalogPage, Int>>()
+    private val pageCache = NativePageCache(maxEntries = 12)
     private val catalog = NativeCatalogRepository { method, params -> core.objectResult(method, params) }
     private val _discoverTab = MutableStateFlow("featured")
     val discoverTab = _discoverTab.asStateFlow()
@@ -161,7 +180,9 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     val accountBusy = _accountBusy.asStateFlow()
     private val _phoneLogin = MutableStateFlow(PhoneLoginUi())
     val phoneLogin = _phoneLogin.asStateFlow()
-    private val snapshots = Channel<String>(Channel.CONFLATED)
+    private val snapshots = Channel<ParsedPlayerSnapshot>(Channel.CONFLATED)
+    private val snapshotListener: (ParsedPlayerSnapshot) -> Unit = { snapshots.trySend(it) }
+    private val ioCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var observing = false
     private var foregroundSync: Job? = null
     private var oauthAttempt: String? = null
@@ -173,7 +194,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     private var favoriteMutationSerial = 0L
     private val favoriteMutationVersions = mutableMapOf<String, Long>()
     private var lastAccountRefreshAt = -60_000L
-    private var lastQueueJson = ""
+    private var lastQueueSignature = ""
     private var lastQueue = emptyList<Track>()
     private var accountScope = "qqmusic" to "default"
 
@@ -196,17 +217,21 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
-            for (json in snapshots) runCatching { acceptPlayer(JSONObject(json)) }
+            for (parsed in snapshots) runCatching { acceptPlayer(parsed) }
         }
         viewModelScope.launch {
             player.map { it.current?.let { track -> Triple(track.providerId, track.profileId, track.id) } }.distinctUntilChanged().collectLatest { key ->
                 _lyrics.value = Lyrics()
                 try {
                     if (key != null) {
-                    val document = core.invoke("provider_lyrics", provider(key.first, key.second).put("id", key.third)) as? JSONObject
-                    if (document != null) {
-                        _lyrics.value = withContext(Dispatchers.Default) { NativeModels.lyrics(document) }
-                    }
+                        val cacheKey = LyricsCacheKey(key.first, key.second, key.third)
+                        val loaded = lyricsCache.getOrFetchSuspend(cacheKey) {
+                            val document = core.invoke("provider_lyrics", provider(key.first, key.second).put("id", key.third)) as? JSONObject
+                            document?.let { withContext(Dispatchers.Default) { NativeModels.lyrics(it) } }
+                        }
+                        if (loaded != null) {
+                            _lyrics.value = loaded
+                        }
                     }
                 } catch (error: CancellationException) { throw error }
                 catch (_: Exception) { /* Lyrics are optional; keep playback usable on a lyrics failure. */ }
@@ -218,11 +243,12 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     fun observe() {
         if (observing) return
         observing = true
-        CoreManager.addCallback(this)
+        CoreManager.addCallback(this, receivePlayerSnapshots = false)
+        CorePlayerSnapshotBus.addListener(snapshotListener)
         // Events can be missed or their pending refresh cancelled while stopped.
         if (route.value.kind == "statistics") loadStatistics(quiet = true)
         foregroundSync = viewModelScope.launch {
-            launch { syncInBackground("player_snapshot") { snapshots.trySend(core.objectResult("player_snapshot").toString()) } }
+            launch { syncInBackground("player_snapshot") { snapshots.trySend(ParsedPlayerSnapshot.fromJson(core.objectResult("player_snapshot"))) } }
             launch {
                 syncInBackground("provider_account_snapshot") {
                     val before = account.value
@@ -238,6 +264,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
 
     fun stopObserving() {
         observing = false
+        CorePlayerSnapshotBus.removeListener(snapshotListener)
         CoreManager.removeCallback(this)
         foregroundSync?.cancel()
         accountJob?.cancel()
@@ -255,7 +282,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     override fun onCoreResponse(id: Long, json: String) = Unit
     override fun onCoreEvent(sequence: Long, channel: String, json: String) {
         when (channel) {
-            "player://snapshot" -> snapshots.trySend(json)
+            "player://snapshot" -> ParsedPlayerSnapshot.parse(json)?.let(snapshots::trySend)
             "api://event" -> viewModelScope.launch {
                 runCatching { JSONObject(json) }.getOrNull()?.let { event ->
                     when (event.text("type")) {
@@ -299,15 +326,16 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         }
     }
 
-    private fun acceptPlayer(value: JSONObject) {
+    private fun acceptPlayer(parsed: ParsedPlayerSnapshot) {
+        val value = parsed.json
         val revision = value.optLong("snapshotRevision", -1)
         val previous = _player.value
         if (revision >= 0 && previous.revision > revision) return
         if (revision == previous.revision && value.optLong("sampledAtMs") > 0 && value.optLong("sampledAtMs") < previous.sampledAt) return
-        val rawQueue = value.optJSONArray("queue")?.toString().orEmpty()
-        if (rawQueue != lastQueueJson) {
+        val signature = parsed.queueSignature
+        if (signature != lastQueueSignature) {
             lastQueue = NativeModels.tracks(value.optJSONArray("queue"))
-            lastQueueJson = rawQueue
+            lastQueueSignature = signature
         }
         _player.value = NativePlayback.decode(value, lastQueue)
     }
@@ -498,7 +526,6 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 _page.value = PageState(merged, loaded = true)
                 pageNumber = number
                 pageCache[target] = merged to number
-                if (pageCache.size > 12) pageCache.remove(pageCache.keys.first())
                 if (target.kind == "favorites") {
                     val seen = merged.tracks.map { it.key }.toSet()
                     fun preserveFavorite(key: String) = key in _pendingFavorites.value || (favoriteMutationVersions[key] ?: 0) > favoriteVersion
@@ -531,10 +558,10 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
 
     private suspend fun executeCommand(method: String, params: JSONObject) {
         val result = core.invoke(method, params)
-        if (result is JSONObject && result.has("queue")) snapshots.trySend(result.toString())
+        if (result is JSONObject && result.has("queue")) snapshots.trySend(ParsedPlayerSnapshot.fromJson(result))
         if (method == "continuation_start") {
             if (result is JSONObject) acceptContinuation(result)
-            snapshots.trySend(core.objectResult("player_snapshot").toString())
+            snapshots.trySend(ParsedPlayerSnapshot.fromJson(core.objectResult("player_snapshot")))
         }
     }
 
@@ -562,7 +589,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         if (method == "player_play_next_queue_entry" && (state.currentEntry?.id == id || state.current == null)) return
         _queueBusy.value = true
         action {
-            try { snapshots.trySend(core.objectResult(method, params).toString()) }
+            try { snapshots.trySend(ParsedPlayerSnapshot.fromJson(core.objectResult(method, params))) }
             finally { _queueBusy.value = false }
         }
     }
@@ -683,12 +710,12 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                     .put("trackId", track.id).put("favorite", desired).put("clientOperationId", UUID.randomUUID().toString())))
                 if (!account.value.owns(track) || revision != account.value.revision || result.optLong("authRevision", -1) != revision) return@action
                 if (result.text("status") !in setOf("applied", "reconciled")) {
-                    pageCache.clear()
+                    pageCache.invalidateWhere { it.kind == "favorites" && it.providerId == track.providerId && it.profileId == track.profileId }
                     if (route.value.kind == "favorites") load(refresh = true)
                     throw CoreFailure(if (result.text("status") == "outcome-unknown") "native.mutation.unknown" else "native.mutation.rejected", "")
                 }
                 _favorites.value = _favorites.value + (track.key to result.optBoolean("favorite"))
-                pageCache.clear()
+                pageCache.invalidateWhere { it.kind == "favorites" && it.providerId == track.providerId && it.profileId == track.profileId }
                 _message.value = NativeText(if (result.optBoolean("favorite")) R.string.native_favorited else R.string.native_unfavorited)
                 if (route.value.kind == "favorites") load(refresh = true)
             } finally { _pendingFavorites.value -= track.key }
@@ -759,7 +786,10 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 collected?.let { request.put("collected", it) }
                 val result = core.objectResult(method, provider(scope.first, scope.second).put("request", request))
                 if (scope != (account.value.providerId to account.value.profileId) || revision != account.value.revision || result.optLong("authRevision", -1) != revision) return@action
-                pageCache.clear()
+                pageCache.invalidateWhere {
+                    it.providerId == scope.first && it.profileId == scope.second &&
+                        (it.kind == "account-playlists" || ((it.kind == "account-playlist" || it.kind == "playlist") && it.id == id))
+                }
                 if (result.text("status") !in setOf("applied", "reconciled")) {
                     if (route.value.id == id) load(refresh = true)
                     throw CoreFailure(if (result.text("status") == "outcome-unknown") "native.mutation.unknown" else "native.mutation.rejected", "")
@@ -799,33 +829,80 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     }
 
     fun loadPlayReport(quiet: Boolean = false) {
+        loadReportSetting(
+            method = "provider_play_report",
+            state = _playReport,
+            quiet = quiet,
+        )
+    }
+
+    fun setPlayReport(enabled: Boolean) {
+        setReportSetting(
+            method = "provider_play_report",
+            state = _playReport,
+            enabled = enabled,
+        )
+    }
+
+    fun loadRecentPlayReport(quiet: Boolean = false) {
+        loadReportSetting(
+            method = "provider_recent_play_report",
+            state = _recentPlayReport,
+            quiet = quiet,
+        )
+    }
+
+    fun setRecentPlayReport(enabled: Boolean) {
+        setReportSetting(
+            method = "provider_recent_play_report",
+            state = _recentPlayReport,
+            enabled = enabled,
+        )
+    }
+
+    fun refreshActivePlayReports() {
+        if (_playReport.value.enabled) loadPlayReport(quiet = true)
+        if (_recentPlayReport.value.enabled) loadRecentPlayReport(quiet = true)
+    }
+
+    private fun loadReportSetting(
+        method: String,
+        state: MutableStateFlow<NativePlayReportState>,
+        quiet: Boolean,
+    ) {
         val scope = route.value.providerId to route.value.profileId
-        if (scope.first != "qqmusic") { _playReport.value = NativePlayReportState(); return }
-        val current = _playReport.value
+        if (scope.first != "qqmusic") { state.value = NativePlayReportState(); return }
+        val current = state.value
         if (current.busy || (current.loading && quiet)) return
-        _playReport.value = current.copy(loading = true, error = false, supported = true)
+        if (!quiet || !current.loaded) {
+            state.value = current.copy(loading = true, error = false, supported = true)
+        }
         viewModelScope.launch {
             try {
-                val result = core.objectResult("provider_play_report", provider(scope.first, scope.second))
-                if (scope == (route.value.providerId to route.value.profileId)) _playReport.value = NativePlayReportState.parse(result)
+                val result = core.objectResult(method, provider(scope.first, scope.second))
+                if (scope == (route.value.providerId to route.value.profileId)) state.value = NativePlayReportState.parse(result)
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) {
-                if (scope == (route.value.providerId to route.value.profileId)) _playReport.value = _playReport.value.copy(loading = false, error = true)
+                if (scope == (route.value.providerId to route.value.profileId)) state.value = state.value.copy(loading = false, error = true)
             }
         }
     }
 
-    fun setPlayReport(enabled: Boolean) {
+    private fun setReportSetting(
+        method: String,
+        state: MutableStateFlow<NativePlayReportState>,
+        enabled: Boolean,
+    ) {
         val scope = route.value.providerId to route.value.profileId
-        if (scope.first != "qqmusic" || _playReport.value.busy) return
-        _playReport.value = _playReport.value.copy(busy = true, error = false)
+        if (scope.first != "qqmusic" || state.value.busy) return
+        state.value = state.value.copy(busy = true, error = false)
         viewModelScope.launch {
             try {
-                val result = core.objectResult("provider_play_report", provider(scope.first, scope.second).put("enabled", enabled))
-                if (scope == (route.value.providerId to route.value.profileId)) _playReport.value = NativePlayReportState.parse(result)
+                val result = core.objectResult(method, provider(scope.first, scope.second).put("enabled", enabled))
+                if (scope == (route.value.providerId to route.value.profileId)) state.value = NativePlayReportState.parse(result)
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) {
-                if (scope == (route.value.providerId to route.value.profileId)) _playReport.value = _playReport.value.copy(busy = false, error = true)
+                if (scope == (route.value.providerId to route.value.profileId)) state.value = state.value.copy(busy = false, error = true)
             }
         }
     }
@@ -840,7 +917,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
             try {
                 val identity = if (current) provider(currentTrack!!.providerId, currentTrack.profileId) else provider()
                 val result = core.objectResult(if (current) "provider_set_current_quality" else "provider_set_preferred_quality", identity.put("quality", value))
-                if (current) snapshots.trySend(result.toString()) else {
+                if (current) snapshots.trySend(ParsedPlayerSnapshot.fromJson(result)) else {
                     preferredQualityRevision++
                     _quality.value = result.text("preferredQuality", value)
                 }
@@ -878,6 +955,13 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
             closePicker()
             if (route.value.kind in setOf("favorites", "recent", "account-playlists", "account-playlist")) {
                 _page.value = PageState(CatalogPage(titleFor(route.value.kind)), loading = true)
+            }
+            if (scope.first != "qqmusic") {
+                _playReport.value = NativePlayReportState()
+                _recentPlayReport.value = NativePlayReportState()
+            } else if (route.value.kind == "settings") {
+                loadPlayReport(quiet = true)
+                loadRecentPlayReport(quiet = true)
             }
         }
         _account.value = next
@@ -1261,13 +1345,14 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 val file = File(directory, "YAQMC-diagnostics-" + System.currentTimeMillis() + ".zip")
                 val target = exportDiagnosticBundle(file)
                 val uri = FileProvider.getUriForFile(context, context.packageName + ".diagnostics", target)
+                val spec = fileShareSpec("application/zip")
                 val send = Intent(Intent.ACTION_SEND).apply {
-                    type = "application/zip"
+                    type = spec.mimeType
                     putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(spec.sendFlags)
                 }
                 context.startActivity(Intent.createChooser(send, localizedString(R.string.native_diag_export))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    .addFlags(spec.chooserFlags))
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) { _message.value = NativeText(R.string.native_diag_export_failed) }
             finally { _diagnostics.value = _diagnostics.value.copy(busy = false) }
@@ -1316,8 +1401,11 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
     }
 
     private fun discardDiagnosticUpload() {
-        diagnosticUploadAttempt?.file?.delete()
+        val file = diagnosticUploadAttempt?.file
         diagnosticUploadAttempt = null
+        if (file != null) {
+            ioCleanupScope.launch { file.delete() }
+        }
     }
 
     private fun runDiagnosticUpload(attempt: DiagnosticUploadAttempt) {
@@ -1500,23 +1588,27 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         val current = _statistics.value
         if (current.exporting != null || current.clearing) return
         val range = current.range
-        val directory = File(getApplication<Application>().cacheDir, "statistics").apply { mkdirs() }
-        val file = File(directory, "YAQMC-statistics-$range.$format")
         _statistics.value = current.copy(exporting = format)
         viewModelScope.launch {
             try {
+                val file = withContext(Dispatchers.IO) {
+                    val directory = File(getApplication<Application>().cacheDir, "statistics").apply { mkdirs() }
+                    File(directory, "YAQMC-statistics-$range.$format")
+                }
                 val result = core.objectResult("statistics_export_to", JSONObject().put("request",
                     JSONObject().put("range", range).put("format", format).put("path", file.absolutePath)))
                 val target = File(result.text("path").ifBlank { file.absolutePath })
                 _message.value = NativeText(R.string.native_stats_exported_count, result.optLong("sessionCount"))
-                if (target.isFile) {
+                if (withContext(Dispatchers.IO) { target.isFile }) {
                     val uri = FileProvider.getUriForFile(context, context.packageName + ".diagnostics", target)
+                    val spec = fileShareSpec(if (format == "json") "application/json" else "text/csv")
                     val send = Intent(Intent.ACTION_SEND).apply {
-                        type = if (format == "json") "application/json" else "text/csv"
+                        type = spec.mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(spec.sendFlags)
                     }
-                    context.startActivity(Intent.createChooser(send, localizedString(R.string.native_stats_export)))
+                    context.startActivity(Intent.createChooser(send, localizedString(R.string.native_stats_export))
+                        .addFlags(spec.chooserFlags))
                 }
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
@@ -1553,6 +1645,18 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         _cacheError.value = false
         viewModelScope.launch {
             try {
+                if (clear) {
+                    val app = getApplication<Application>()
+                    val activeUploadFile = diagnosticUploadAttempt?.file
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val imageLoader = SingletonImageLoader.get(app)
+                            imageLoader.memoryCache?.clear()
+                            imageLoader.diskCache?.clear()
+                        }
+                        clearAndroidTempCaches(app.cacheDir, keepFile = activeUploadFile)
+                    }
+                }
                 _cache.value = NativeCacheStats.parse(core.objectResult(if (clear) "app_clear_cache" else "app_cache_stats"))
                 if (clear) _message.value = NativeText(R.string.native_cache_cleared)
             } catch (error: CancellationException) { throw error }

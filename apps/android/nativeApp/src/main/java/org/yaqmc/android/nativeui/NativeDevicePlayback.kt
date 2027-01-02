@@ -30,7 +30,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -162,11 +165,14 @@ internal fun DevicePlaybackControl(track: Track, model: NativeViewModel) {
         }
     }
 
-    LaunchedEffect(open) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(open, lifecycle) {
         if (!open) return@LaunchedEffect
-        while (isActive) {
-            readSharing()
-            delay(3_000)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                readSharing()
+                delay(3_000)
+            }
         }
     }
     LaunchedEffect(preview) {

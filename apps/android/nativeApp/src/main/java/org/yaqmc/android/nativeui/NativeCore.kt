@@ -3,9 +3,11 @@ package org.yaqmc.android.nativeui
 import android.content.Context
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.yaqmc.android.core.CoreInitState
 import org.yaqmc.android.core.CoreManager
 import org.yaqmc.android.media.PlaybackService
 
@@ -50,6 +52,10 @@ internal class NativeCore(private val context: Context) : NativeCoreApi {
             else -> 30_000
         },
     ) {
+        if (!CoreManager.isReady()) {
+            val state = CoreManager.initState.first { it is CoreInitState.Ready || it is CoreInitState.Failed }
+            if (state is CoreInitState.Failed) throw CoreFailure("core.unavailable", "")
+        }
         var prepared = false
         if (PlaybackService.isPlaybackStartMethod(method)) {
             prepared = suspendCancellableCoroutine { continuation ->

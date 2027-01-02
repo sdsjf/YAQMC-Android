@@ -46,6 +46,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import org.yaqmc.android.R
@@ -118,16 +119,17 @@ internal class LyricClock {
 }
 
 @Composable
-internal fun rememberLyricClock(player: PlayerState): State<Long> {
+internal fun rememberLyricClock(player: PlayerState, active: Boolean = true): State<Long> {
     val result = remember { mutableLongStateOf(player.position) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val latest = rememberUpdatedState(player)
     // Only restart on track/transport changes. Core samples arrive every few hundred milliseconds;
     // restarting this effect for each of them moved the clock write out of the frame callback,
     // which made the renderer occasionally see a skipped and then a doubled step.
-    LaunchedEffect(player.currentEntry?.id, player.current?.key, player.playing, player.phase, lifecycle) {
-        val running = player.playing && player.phase == "playing"
+    LaunchedEffect(player.currentEntry?.id, player.current?.key, player.playing, player.phase, active, lifecycle) {
+        val running = active && player.playing && player.phase == "playing"
         result.longValue = player.position
+        if (!active) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             if (!running) {
                 // Paused: follow seeks directly, without a frame loop.
@@ -164,6 +166,27 @@ internal fun rememberLyricClock(player: PlayerState): State<Long> {
         }
     }
     return result
+}
+
+@Composable
+internal fun LyricList(
+    lyrics: Lyrics,
+    playerFlow: StateFlow<PlayerState>,
+    settings: NativeLyricPreferences,
+    seek: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    baseSize: Float? = null,
+    fadeEdges: Boolean = false,
+    playing: Boolean = true,
+    active: Boolean = true,
+) = key(lyrics.songId) {
+    if (lyrics.synchronized && lyrics.lines.any { it.start != null }) {
+        AmllLyricList(lyrics, playerFlow, playing, settings, seek, modifier, baseSize, fadeEdges, active)
+    } else {
+        val player by playerFlow.collectAsState()
+        val clock = rememberLyricClock(player, active = active)
+        LegacyLyricList(lyrics, clock, settings, seek, modifier, baseSize, fadeEdges)
+    }
 }
 
 @Composable

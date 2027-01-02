@@ -24,42 +24,113 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import org.yaqmc.android.R
 
+internal enum class PlayReportSummaryKind {
+    Error, Disabled, Waiting, Reported, ReportedAt, Unconfirmed, UnconfirmedWithCode,
+}
+
 internal data class NativePlayReportState(
     val supported: Boolean = false, val loaded: Boolean = false, val enabled: Boolean = false,
-    val reportStatus: String = "", val lastError: String = "",
+    val reportStatus: String = "", val lastError: String = "", val lastReportedAtMs: Long? = null,
     val loading: Boolean = false, val busy: Boolean = false, val error: Boolean = false,
 ) {
     companion object {
-        fun parse(value: JSONObject) = NativePlayReportState(
-            supported = true, loaded = true, enabled = value.optBoolean("enabled"),
-            reportStatus = value.text("reportStatus"), lastError = value.text("lastErrorCode"),
-        )
+        fun parse(value: JSONObject): NativePlayReportState {
+            val timestamp = if (value.isNull("lastReportedAtMs")) null
+            else value.optLong("lastReportedAtMs", 0L).takeIf { it > 0L }
+            return NativePlayReportState(
+                supported = true, loaded = true, enabled = value.optBoolean("enabled"),
+                reportStatus = value.text("reportStatus"), lastError = value.text("lastErrorCode"),
+                lastReportedAtMs = timestamp,
+            )
+        }
     }
+}
+
+internal fun formatReportTime(
+    timestampMs: Long,
+    locale: Locale = Locale.getDefault(),
+    timeZone: TimeZone = TimeZone.getDefault(),
+): String = SimpleDateFormat("HH:mm:ss", locale).apply { this.timeZone = timeZone }.format(Date(timestampMs))
+
+internal fun resolvePlayReportSummary(state: NativePlayReportState): PlayReportSummaryKind = when {
+    state.error -> PlayReportSummaryKind.Error
+    !state.enabled -> PlayReportSummaryKind.Disabled
+    state.reportStatus == "reported" && state.lastReportedAtMs != null -> PlayReportSummaryKind.ReportedAt
+    state.reportStatus == "reported" -> PlayReportSummaryKind.Reported
+    state.reportStatus == "unconfirmed" && state.lastError.isNotBlank() -> PlayReportSummaryKind.UnconfirmedWithCode
+    state.reportStatus == "unconfirmed" -> PlayReportSummaryKind.Unconfirmed
+    else -> PlayReportSummaryKind.Waiting
+}
+
+@Composable
+private fun playReportSummaryText(
+    state: NativePlayReportState,
+    summaryRes: Int,
+    waitingRes: Int,
+    reportedRes: Int,
+    reportedAtRes: Int,
+    unconfirmedRes: Int,
+    unconfirmedCodeRes: Int,
+    errorRes: Int,
+): String = when (resolvePlayReportSummary(state)) {
+    PlayReportSummaryKind.Error -> stringResource(errorRes)
+    PlayReportSummaryKind.Disabled -> stringResource(summaryRes)
+    PlayReportSummaryKind.Waiting -> stringResource(waitingRes)
+    PlayReportSummaryKind.Reported -> stringResource(reportedRes)
+    PlayReportSummaryKind.ReportedAt -> stringResource(reportedAtRes, formatReportTime(state.lastReportedAtMs!!))
+    PlayReportSummaryKind.Unconfirmed -> stringResource(unconfirmedRes)
+    PlayReportSummaryKind.UnconfirmedWithCode -> stringResource(unconfirmedCodeRes, state.lastError)
 }
 
 @Composable
 internal fun Settings(model: NativeViewModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(model, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.loadSettingsQuality() }
+    val account by model.account.collectAsStateWithLifecycle()
+    LaunchedEffect(model, lifecycle, account.providerId, account.profileId, account.revision) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            model.loadSettingsQuality()
+            model.loadPlayReport(quiet = true)
+            model.loadRecentPlayReport(quiet = true)
+            while (isActive) {
+                delay(3_000)
+                model.refreshActivePlayReports()
+            }
+        }
     }
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val quality by model.quality.collectAsStateWithLifecycle()
     val qualityBusy by model.qualityBusy.collectAsStateWithLifecycle()
     val playReport by model.playReport.collectAsStateWithLifecycle()
-    LaunchedEffect(model) { model.loadPlayReport() }
-    val playReportSummary = when {
-        playReport.error -> stringResource(R.string.native_play_report_error)
-        playReport.enabled -> stringResource(when (playReport.reportStatus) {
-            "reported" -> R.string.native_play_report_reported
-            "unconfirmed" -> R.string.native_play_report_unconfirmed
-            else -> R.string.native_play_report_waiting
-        })
-        else -> stringResource(R.string.native_play_report_summary)
-    }
+    val recentPlayReport by model.recentPlayReport.collectAsStateWithLifecycle()
+    val playReportSummary = playReportSummaryText(
+        state = playReport,
+        summaryRes = R.string.native_play_report_summary,
+        waitingRes = R.string.native_play_report_waiting,
+        reportedRes = R.string.native_play_report_reported,
+        reportedAtRes = R.string.native_play_report_reported_at,
+        unconfirmedRes = R.string.native_play_report_unconfirmed,
+        unconfirmedCodeRes = R.string.native_play_report_unconfirmed_code,
+        errorRes = R.string.native_play_report_error,
+    )
+    val recentPlayReportSummary = playReportSummaryText(
+        state = recentPlayReport,
+        summaryRes = R.string.native_recent_play_report_summary,
+        waitingRes = R.string.native_recent_play_report_waiting,
+        reportedRes = R.string.native_recent_play_report_reported,
+        reportedAtRes = R.string.native_recent_play_report_reported_at,
+        unconfirmedRes = R.string.native_recent_play_report_unconfirmed,
+        unconfirmedCodeRes = R.string.native_recent_play_report_unconfirmed_code,
+        errorRes = R.string.native_recent_play_report_error,
+    )
     var languageDialog by rememberSaveable { mutableStateOf(false) }
     var qualityDialog by rememberSaveable { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().testTag("settings-list"),
@@ -75,6 +146,11 @@ internal fun Settings(model: NativeViewModel) {
                     NativeSettingsDivider()
                     NativeSwitchRow(stringResource(R.string.native_play_report), playReportSummary, playReport.enabled, model::setPlayReport,
                         tag = "settings-play-report", enabled = !playReport.busy && !playReport.loading)
+                }
+                if (recentPlayReport.supported) {
+                    NativeSettingsDivider()
+                    NativeSwitchRow(stringResource(R.string.native_recent_play_report), recentPlayReportSummary, recentPlayReport.enabled, model::setRecentPlayReport,
+                        tag = "settings-recent-play-report", enabled = !recentPlayReport.busy && !recentPlayReport.loading)
                 }
                 NativeSettingsDivider()
                 NativeSwitchRow(stringResource(R.string.native_lyricon_output), stringResource(R.string.native_lyricon_output_summary),

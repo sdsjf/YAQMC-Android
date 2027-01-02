@@ -149,7 +149,7 @@ private fun NativeShell(model: NativeViewModel, login: (String) -> Unit, share: 
             isAppearanceLightNavigationBars = !dark
         }
     }
-    val colors = remember(preferences.appearance, dark) { nativeColorScheme(preferences.appearance, dark) }
+    val colors = rememberNativeColorScheme(preferences.appearance, dark)
     val typography = remember(preferences.appearance.fontFamily) { nativeTypography(preferences.appearance.fontFamily) }
     val roots = nativeRootDestinations.map { it to titleFor(it).resolve() }
     val wide = LocalConfiguration.current.screenWidthDp >= 600

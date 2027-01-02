@@ -54,7 +54,64 @@ class NativeAccountModelsTest {
         assertNull(safePhoneSecurityUrl("http://y.qq.com/security"))
         assertNull(safePhoneSecurityUrl("https://user@y.qq.com/security"))
         assertNull(safePhoneSecurityUrl("https://y.qq.com/security path"))
+        assertNull(safePhoneSecurityUrl("https://y.qq.com/security\u0000path"))
+        assertNull(safePhoneSecurityUrl("https://y.qq.com/security\u007fpath"))
         assertNull(safePhoneSecurityUrl(""))
+    }
+
+    @Test fun phoneSecurityNavigationRoutesFramesAndBridgeUrls() {
+        assertEquals(
+            PhoneSecurityNavigationAction.AllowMain,
+            resolvePhoneSecurityNavigation("https://y.qq.com/security?step=1", "https", isForMainFrame = true),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Block,
+            resolvePhoneSecurityNavigation("http://y.qq.com/security", "http", isForMainFrame = true),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Block,
+            resolvePhoneSecurityNavigation("about:blank", "about", isForMainFrame = true),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.AllowSubframe,
+            resolvePhoneSecurityNavigation("https://captcha.example.test/frame", "https", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.AllowSubframe,
+            resolvePhoneSecurityNavigation("about:blank", "about", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.AllowSubframe,
+            resolvePhoneSecurityNavigation("blob:https://y.qq.com/id", "blob", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.AllowSubframe,
+            resolvePhoneSecurityNavigation("data:text/html,ok", "data", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Block,
+            resolvePhoneSecurityNavigation("http://captcha.example.test/frame", "http", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Block,
+            resolvePhoneSecurityNavigation("javascript:alert(1)", "javascript", isForMainFrame = false),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Verified,
+            resolvePhoneSecurityNavigation(
+                "qqmusic://qq.com/ui/setSecureVerificationStatus?p=%7B%22status%22%3A0%7D#1",
+                "qqmusic",
+                isForMainFrame = false,
+            ),
+        )
+        assertEquals(
+            PhoneSecurityNavigationAction.Rejected,
+            resolvePhoneSecurityNavigation(
+                "qqmusic://qq.com/ui/setSecureVerificationStatus?p=%7B%22status%22%3A1%7D#2",
+                "qqmusic",
+                isForMainFrame = true,
+            ),
+        )
     }
 
     @Test fun phoneSecurityBridgeRecognizesOfficialUrlAndConsoleEvents() {

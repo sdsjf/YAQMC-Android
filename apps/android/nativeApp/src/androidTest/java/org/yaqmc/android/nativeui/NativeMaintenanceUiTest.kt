@@ -344,6 +344,36 @@ class NativeMaintenanceUiTest {
         } finally { exported?.delete() }
     }
 
+    @Test fun statisticsExportUsesNewTaskChooserAndReadableContentUri() {
+        var sent: Intent? = null
+        val context = object : ContextWrapper(compose.activity) {
+            override fun startActivity(intent: Intent) { sent = intent }
+        }
+        var exported: File? = null
+        respond = { method, params -> if (method == "statistics_export_to") {
+            val request = params.getJSONObject("request")
+            assertEquals("json", request.getString("format"))
+            File(request.getString("path")).also { exported = it; it.writeText("""{"sessions":1}""") }
+            JSONObject().put("path", exported!!.absolutePath).put("sessionCount", 1)
+        } else JSONObject() }
+        create()
+        try {
+            compose.runOnIdle { model.exportStatistics("json", context) }
+            compose.waitUntil(5000) { sent != null && model.statistics.value.exporting == null }
+            val sentIntent = sent!!
+            assertTrue(sentIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+            @Suppress("DEPRECATION")
+            val send = sentIntent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+            assertEquals("application/json", send.type)
+            assertTrue(send.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            @Suppress("DEPRECATION")
+            val uri = send.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)!!
+            assertEquals("content", uri.scheme)
+            assertEquals(context.packageName + ".diagnostics", uri.authority)
+            context.contentResolver.openInputStream(uri)!!.use { assertEquals("""{"sessions":1}""", it.reader().readText()) }
+        } finally { exported?.delete() }
+    }
+
     @Test fun diagnosticUploadRequiresConfirmationAndRetriesWithTheSameBundle() {
         val firstResponse = CompletableDeferred<Unit>()
         val uploads = CopyOnWriteArrayList<Pair<String, File>>()
