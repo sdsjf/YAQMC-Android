@@ -3,6 +3,7 @@ package org.yaqmc.android.media
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -15,9 +16,37 @@ import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import java.net.URI
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaqmc.android.core.CoreManager
+import org.yaqmc.android.core.CorePlayerSnapshotBus
+import org.yaqmc.android.core.ParsedPlayerSnapshot
+
+internal const val CORE_PLAYER_SEEK_INVALIDATE_THRESHOLD_MS = 1_500L
+
+internal fun shouldInvalidateCorePlayerState(
+    hasPublishedState: Boolean,
+    playlistChanged: Boolean,
+    indexChanged: Boolean,
+    durationChanged: Boolean,
+    shuffleChanged: Boolean,
+    repeatChanged: Boolean,
+    volumeChanged: Boolean,
+    phaseChanged: Boolean,
+    projectionChanged: Boolean,
+    errorChanged: Boolean,
+    nextPositionMs: Long,
+    expectedPositionMs: Long,
+): Boolean {
+    if (!hasPublishedState) return true
+    if (playlistChanged || indexChanged || durationChanged || shuffleChanged ||
+        repeatChanged || volumeChanged || phaseChanged || projectionChanged || errorChanged
+    ) {
+        return true
+    }
+    return abs(nextPositionMs - expectedPositionMs) >= CORE_PLAYER_SEEK_INVALIDATE_THRESHOLD_MS
+}
 
 /** Media3 Player facade. Rust Core remains the only playback engine and clock. */
 @OptIn(UnstableApi::class)
@@ -34,6 +63,8 @@ class CorePlayer(
     },
 ) : SimpleBasePlayer(looper), CoreManager.Callback {
     @Volatile private var positionMs = 0L
+    @Volatile private var positionAnchorMs = 0L
+    @Volatile private var positionAnchorElapsedMs = 0L
     @Volatile private var durationMs = C.TIME_UNSET
     @Volatile private var currentIndex = C.INDEX_UNSET
     @Volatile private var repeatMode = Player.REPEAT_MODE_OFF
@@ -48,19 +79,39 @@ class CorePlayer(
     /** Opt-in lyric projection for the current item (capsule / car title, Honor lock screen). */
     @Volatile private var sessionLyric: SessionLyric? = null
     private var resourcesHeld = false
+    private var hasPublishedState = false
+    private var closed = false
+    private var cachedQueueSignature = ""
+    private var cachedActiveIndex = C.INDEX_UNSET
+    private var cachedActiveDuration: Long? = null
+    private var cancelReadyWait: (() -> Unit)? = null
     private val handler = Handler(looper)
+    private val snapshotListener: (ParsedPlayerSnapshot) -> Unit = ::applyParsedSnapshot
 
     init {
-        CoreManager.addCallback(this)
-        runCatching {
+        CoreManager.addCallback(this, receivePlayerSnapshots = false)
+        CorePlayerSnapshotBus.addListener(snapshotListener)
+        val initial = runCatching {
             sendCoreRequest("player_snapshot", "{}", ::applyCoreEnvelope)
+        }
+        if (initial.isFailure && !CoreManager.isReady()) {
+            cancelReadyWait = CoreManager.whenReady {
+                if (!closed) {
+                    runCatching { sendCoreRequest("player_snapshot", "{}", ::applyCoreEnvelope) }
+                }
+            }
         }
     }
 
     override fun getState(): State {
         val currentPlaylist = playlist
         val normalizedIndex = currentIndex.takeIf { it in currentPlaylist.indices } ?: C.INDEX_UNSET
-        val currentPos = CoreManager.audioBackend?.currentPositionMs ?: positionMs
+        val currentPos = CoreManager.audioBackend?.currentPositionForUiMs() ?: positionMs
+        val positionSupplier = if (projection.phase == MediaPlaybackPhase.READY && projection.playWhenReady) {
+            PositionSupplier.getExtrapolating(currentPos, 1f)
+        } else {
+            PositionSupplier.getConstant(currentPos)
+        }
         return State.Builder()
             .setAvailableCommands(
                 Player.Commands.Builder().addAll(
@@ -83,7 +134,7 @@ class CorePlayer(
             .setIsLoading(projection.loading)
             .setPlayerError(playerError)
             .setCurrentMediaItemIndex(normalizedIndex)
-            .setContentPositionMs(currentPos)
+            .setContentPositionMs(positionSupplier)
             .setVolume(volume)
             .setRepeatMode(repeatMode)
             .setShuffleModeEnabled(shuffle)
@@ -161,7 +212,13 @@ class CorePlayer(
         Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> invokeCore("player_next")
         Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> invokeCore("player_previous")
         else -> {
-            if (positionMs != C.TIME_UNSET) this.positionMs = positionMs.coerceAtLeast(0L)
+            if (positionMs != C.TIME_UNSET) {
+                val target = positionMs.coerceAtLeast(0L)
+                this.positionMs = target
+                positionAnchorMs = target
+                positionAnchorElapsedMs = SystemClock.elapsedRealtime()
+            }
+            hasPublishedState = true
             invalidateState()
             invokeCore("player_seek", JSONObject().put("positionMs", this.positionMs).toString())
         }
@@ -169,23 +226,30 @@ class CorePlayer(
 
     override fun handleSetRepeatMode(mode: Int): ListenableFuture<*> {
         repeatMode = mode
+        hasPublishedState = true
         invalidateState()
         return invokeCore("player_set_repeat", JSONObject().put("mode", repeatName(mode)).toString())
     }
 
     override fun handleSetShuffleModeEnabled(enabled: Boolean): ListenableFuture<*> {
         shuffle = enabled
+        hasPublishedState = true
         invalidateState()
         return invokeCore("player_set_shuffle", JSONObject().put("enabled", enabled).toString())
     }
 
     override fun handleSetVolume(value: Float, volumeOperationType: Int): ListenableFuture<*> {
         volume = value.coerceIn(0f, 1f)
+        hasPublishedState = true
         invalidateState()
         return invokeCore("player_set_volume", JSONObject().put("volume", volume).toString())
     }
 
     fun close() {
+        closed = true
+        cancelReadyWait?.invoke()
+        cancelReadyWait = null
+        CorePlayerSnapshotBus.removeListener(snapshotListener)
         CoreManager.removeCallback(this)
     }
 
@@ -247,37 +311,94 @@ class CorePlayer(
     }
 
     private fun applySnapshot(json: String) {
-        runCatching { JSONObject(json) }.getOrNull()?.let(::applySnapshotObject)
+        ParsedPlayerSnapshot.parse(json)?.let(::applyParsedSnapshot)
     }
 
     private fun applySnapshotObject(state: JSONObject) {
+        applyParsedSnapshot(ParsedPlayerSnapshot.fromJson(state))
+    }
+
+    private fun applyParsedSnapshot(parsed: ParsedPlayerSnapshot) {
+        val state = parsed.json
+        val queueSignature = parsed.queueSignature
         val nextPosition = state.optLong("positionMs", positionMs).coerceAtLeast(0L)
         val nextDuration = state.nullableLong("playbackDurationMs")
         val nextIndex = state.nullableInt("currentIndex") ?: C.INDEX_UNSET
         val nextShuffle = state.optBoolean("shuffle", shuffle)
         val nextRepeat = repeatModeFrom(state.optString("repeat", "off"))
-        val nextPlaylist = mediaItems(state.optJSONArray("queue"), state.optJSONArray("queueEntries"), nextIndex, nextDuration)
         val nextPhase = CorePlaybackPhase.fromWire(state.optString("playbackState", "idle"))
         val corePlayWhenReady = if (state.has("playWhenReady")) state.optBoolean("playWhenReady") else null
         val failure = state.optJSONObject("playbackError")
-        val nextVolume = state.optDouble("volume", volume.toDouble()).toFloat().coerceIn(0f, 1f)
-        val muted = state.optBoolean("isMuted", false)
+        val rawVolume = state.optDouble("volume", volume.toDouble()).toFloat().coerceIn(0f, 1f)
+        val nextVolume = if (state.optBoolean("isMuted", false)) 0f else rawVolume
 
         handler.post {
-            // Resolve intent on the player thread, after all earlier snapshots and user commands.
-            val nextProjection = projectPlaybackState(nextPhase, projection.playWhenReady, corePlayWhenReady)
+            if (closed) return@post
+            // Resolve intent and queue cache on the player thread, after all earlier snapshots and commands.
+            val prevProjection = projection
+            val prevPhase = corePhase
+            val prevIndex = currentIndex
+            val prevDuration = durationMs
+            val prevShuffle = shuffle
+            val prevRepeat = repeatMode
+            val prevVolume = volume
+            val prevError = playerError
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val expectedPosition = if (prevProjection.phase == MediaPlaybackPhase.READY &&
+                prevProjection.playWhenReady &&
+                positionAnchorElapsedMs > 0L
+            ) {
+                positionAnchorMs + (nowElapsed - positionAnchorElapsedMs).coerceAtLeast(0L)
+            } else {
+                positionMs
+            }
+
+            val queueChanged = queueSignature != cachedQueueSignature ||
+                nextIndex != cachedActiveIndex ||
+                nextDuration != cachedActiveDuration
+            if (queueChanged) {
+                playlist = mediaItems(state.optJSONArray("queue"), state.optJSONArray("queueEntries"), nextIndex, nextDuration)
+                cachedQueueSignature = queueSignature
+                cachedActiveIndex = nextIndex
+                cachedActiveDuration = nextDuration
+            }
+
+            val nextProjection = projectPlaybackState(nextPhase, prevProjection.playWhenReady, corePlayWhenReady)
+            val nextDurationMs = nextDuration?.takeIf { it >= 0 } ?: C.TIME_UNSET
+            val nextError = if (nextProjection.error) playbackException(failure) else null
+            val errorChanged = prevError?.errorCode != nextError?.errorCode || prevError?.message != nextError?.message
+
             positionMs = nextPosition
-            durationMs = nextDuration?.takeIf { it >= 0 } ?: C.TIME_UNSET
+            durationMs = nextDurationMs
             currentIndex = nextIndex
             shuffle = nextShuffle
             repeatMode = nextRepeat
-            playlist = nextPlaylist
-            volume = if (muted) 0f else nextVolume
+            volume = nextVolume
             corePhase = nextPhase
             projection = nextProjection
-            playerError = if (nextProjection.error) playbackException(failure) else null
+            playerError = nextError
             notifyResourceState(nextProjection.holdsPlaybackResources)
-            invalidateState()
+
+            if (shouldInvalidateCorePlayerState(
+                    hasPublishedState = hasPublishedState,
+                    playlistChanged = queueChanged,
+                    indexChanged = prevIndex != nextIndex,
+                    durationChanged = prevDuration != nextDurationMs,
+                    shuffleChanged = prevShuffle != nextShuffle,
+                    repeatChanged = prevRepeat != nextRepeat,
+                    volumeChanged = prevVolume != nextVolume,
+                    phaseChanged = prevPhase != nextPhase,
+                    projectionChanged = prevProjection != nextProjection,
+                    errorChanged = errorChanged,
+                    nextPositionMs = nextPosition,
+                    expectedPositionMs = expectedPosition,
+                )
+            ) {
+                positionAnchorMs = nextPosition
+                positionAnchorElapsedMs = nowElapsed
+                hasPublishedState = true
+                invalidateState()
+            }
         }
     }
 
@@ -293,6 +414,7 @@ class CorePlayer(
             },
         )
         notifyResourceState(projection.holdsPlaybackResources)
+        hasPublishedState = true
         invalidateState()
     }
 

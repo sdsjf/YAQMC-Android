@@ -54,4 +54,23 @@ class PlaybackStateProjectionTest {
         assertTrue(failed.error)
         assertFalse(failed.holdsPlaybackResources)
     }
+
+    @Test
+    fun `stopped service recovers cleanly to loading and playing`() {
+        val stopped = projectPlaybackState(CorePlaybackPhase.STOPPED, true)
+        assertEquals(MediaPlaybackPhase.IDLE, stopped.phase)
+        assertFalse(stopped.playWhenReady)
+        assertFalse(stopped.holdsPlaybackResources)
+        assertFalse(stopped.error)
+
+        val loading = projectPlaybackState(CorePlaybackPhase.LOADING, stopped.playWhenReady, true)
+        assertEquals(MediaPlaybackPhase.BUFFERING, loading.phase)
+        assertTrue(loading.playWhenReady)
+        assertTrue(loading.holdsPlaybackResources)
+
+        val playing = projectPlaybackState(CorePlaybackPhase.PLAYING, loading.playWhenReady)
+        assertEquals(MediaPlaybackPhase.READY, playing.phase)
+        assertTrue(playing.playWhenReady)
+        assertTrue(playing.holdsPlaybackResources)
+    }
 }

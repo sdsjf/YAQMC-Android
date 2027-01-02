@@ -11,9 +11,13 @@ import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaqmc.android.core.CoreManager
+import org.yaqmc.android.core.CorePlayerSnapshotBus
+import org.yaqmc.android.core.LyricsCacheKey
+import org.yaqmc.android.core.ParsedPlayerSnapshot
+import org.yaqmc.android.core.SharedLyricsCache
+import org.yaqmc.android.core.fetchLyricsViaCore
 import org.yaqmc.android.nativeui.Lyrics
 import org.yaqmc.android.nativeui.NativeLyricPreferences
-import org.yaqmc.android.nativeui.NativeModels
 import org.yaqmc.android.nativeui.NativePreferenceStore
 import org.yaqmc.android.nativeui.text
 
@@ -32,10 +36,15 @@ internal class SessionLyricsOutput(
     context: Context,
     private val preferences: SharedPreferences,
     private val sink: (SessionLyric?) -> Unit,
-) : CoreManager.Callback {
+) {
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val lyricsRequestSerial = AtomicLong()
+    private val snapshotListener: (ParsedPlayerSnapshot) -> Unit = { parsed ->
+        main.post { if (subscribed) handleSnapshot(parsed.json) }
+    }
+    private var cancelReadyWait: (() -> Unit)? = null
+    private var cancelLyricsWait: (() -> Unit)? = null
     private var subscribed = false
     private var titleEnabled = false
     private var honorEnabled = false
@@ -62,11 +71,13 @@ internal class SessionLyricsOutput(
         log("settings title=$titleEnabled honorLockScreen=$honorEnabled")
         if (shouldSubscribe && !subscribed) {
             subscribed = true
-            CoreManager.addCallback(this)
+            CorePlayerSnapshotBus.addListener(snapshotListener)
             requestSnapshot()
         } else if (!shouldSubscribe && subscribed) {
             subscribed = false
-            CoreManager.removeCallback(this)
+            CorePlayerSnapshotBus.removeListener(snapshotListener)
+            cancelReadyWait?.invoke()
+            cancelReadyWait = null
             reset()
         }
         if (subscribed) publish()
@@ -78,21 +89,26 @@ internal class SessionLyricsOutput(
     }
 
     fun release() {
-        if (subscribed) CoreManager.removeCallback(this)
+        if (subscribed) CorePlayerSnapshotBus.removeListener(snapshotListener)
         subscribed = false
+        cancelReadyWait?.invoke()
+        cancelReadyWait = null
         reset()
         main.removeCallbacksAndMessages(null)
     }
 
-    override fun onCoreResponse(id: Long, json: String) = Unit
-
-    override fun onCoreEvent(sequence: Long, channel: String, json: String) {
-        if (channel != "player://snapshot") return
-        val snapshot = runCatching { JSONObject(json) }.getOrNull() ?: return
-        main.post { if (subscribed) handleSnapshot(snapshot) }
-    }
-
     private fun requestSnapshot() {
+        cancelReadyWait?.invoke()
+        cancelReadyWait = null
+        if (!CoreManager.isReady()) {
+            cancelReadyWait = CoreManager.whenReady {
+                main.post {
+                    cancelReadyWait = null
+                    if (subscribed) requestSnapshot()
+                }
+            }
+            return
+        }
         runCatching {
             CoreManager.invoke("player_snapshot", "{}", onResponse = { json ->
                 val result = runCatching { JSONObject(json).optJSONObject("result") }.getOrNull()
@@ -103,6 +119,8 @@ internal class SessionLyricsOutput(
 
     private fun reset() {
         cancelLineSwitch()
+        cancelLyricsWait?.invoke()
+        cancelLyricsWait = null
         pendingSend?.let(main::removeCallbacks)
         pendingSend = null
         activeTrackKey = null
@@ -123,6 +141,8 @@ internal class SessionLyricsOutput(
         lastPositionAt = SystemClock.elapsedRealtime()
         if (track == null) {
             if (activeTrackKey != null) {
+                cancelLyricsWait?.invoke()
+                cancelLyricsWait = null
                 activeTrackKey = null
                 activeMediaId = null
                 activeLyrics = null
@@ -139,6 +159,8 @@ internal class SessionLyricsOutput(
         val mediaId = track.optString("id", "queue-$index")
         val key = "$providerId\u0000$profileId\u0000$id"
         if (key != activeTrackKey) {
+            cancelLyricsWait?.invoke()
+            cancelLyricsWait = null
             activeTrackKey = key
             activeMediaId = mediaId
             activeLyrics = null
@@ -150,31 +172,25 @@ internal class SessionLyricsOutput(
     }
 
     private fun requestLyrics(providerId: String, profileId: String, id: String, serial: Long) {
-        runCatching {
-            CoreManager.invoke(
-                "provider_lyrics",
-                JSONObject().put("providerId", providerId).put("profileId", profileId).put("id", id).toString(),
-                onResponse = { response ->
-                    val model = runCatching {
-                        JSONObject(response).takeIf { it.optBoolean("ok") }?.optJSONObject("result")
-                            ?.let(NativeModels::lyrics)
-                    }.getOrNull()
-                    main.post {
-                        if (!subscribed || serial != lyricsRequestSerial.get()) return@post
-                        activeLyrics = model
-                        lyricsState = if (model != null && model.synchronized && model.lines.any { it.start != null }) {
-                            HonorLyricType.LRC
-                        } else {
-                            HonorLyricType.NONE
-                        }
-                        log("lyrics id=$id lines=${model?.lines?.size ?: 0} synced=${model?.synchronized}")
-                        publish()
+        val key = LyricsCacheKey(providerId, profileId, id)
+        cancelLyricsWait = SharedLyricsCache.shared.getOrFetch(
+            key = key,
+            fetcher = { done -> fetchLyricsViaCore(key, done) },
+            onResult = { model ->
+                main.post {
+                    if (!subscribed || serial != lyricsRequestSerial.get()) return@post
+                    cancelLyricsWait = null
+                    activeLyrics = model
+                    lyricsState = if (model != null && model.synchronized && model.lines.any { it.start != null }) {
+                        HonorLyricType.LRC
+                    } else {
+                        HonorLyricType.NONE
                     }
-                },
-            )
-        }.onFailure {
-            lyricsState = HonorLyricType.NONE
-        }
+                    log("lyrics id=$id lines=${model?.lines?.size ?: 0} synced=${model?.synchronized}")
+                    publish()
+                }
+            },
+        )
     }
 
     /** Recomputes the projection, sends it (throttled) and schedules the next line change. */

@@ -22,13 +22,61 @@ import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import org.yaqmc.android.core.CoreManager
+
+internal class ExoPlaybackCoordinator {
+    data class LoadTicket(val epoch: Long, val streamId: Long)
+
+    private val epochCounter = AtomicLong(0L)
+    var activeEpoch: Long = 0L
+        private set
+    var activeStreamId: Long = 0L
+        private set
+
+    fun beginLoad(streamId: Long): LoadTicket = LoadTicket(epochCounter.incrementAndGet(), streamId)
+
+    fun beginStop(): Long = epochCounter.incrementAndGet()
+
+    fun currentEpoch(): Long = epochCounter.get()
+
+    fun isCurrent(epoch: Long): Boolean = epoch == epochCounter.get()
+
+    fun applyLoadOnMain(ticket: LoadTicket): Boolean {
+        if (!isCurrent(ticket.epoch)) return false
+        activeEpoch = ticket.epoch
+        activeStreamId = ticket.streamId
+        return true
+    }
+
+    fun applyStopOnMain(epoch: Long): Long? {
+        if (!isCurrent(epoch)) return null
+        val previous = activeStreamId
+        activeEpoch = epoch
+        activeStreamId = 0L
+        return previous
+    }
+
+    fun streamIdForProgressReport(): Long? {
+        if (!isCurrent(activeEpoch) || activeStreamId == 0L) return null
+        return activeStreamId
+    }
+}
+
+internal object ExoProgressPollingPolicy {
+    fun shouldPoll(
+        isPlaying: Boolean,
+        isAppForeground: Boolean,
+        isSleepingForOffload: Boolean,
+    ): Boolean = isPlaying && isAppForeground && !isSleepingForOffload
+}
 
 @OptIn(UnstableApi::class)
 class ExoAudioBackend(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val dataSourceFactory = DefaultDataSource.Factory(context.applicationContext)
     private val exoPlayer: ExoPlayer
+    private val coordinator = ExoPlaybackCoordinator()
 
     @Volatile var currentPositionMs: Long = 0L
         private set
@@ -45,17 +93,12 @@ class ExoAudioBackend(context: Context) {
     @Volatile var errorKind: String? = null
         private set
 
-    /** Stream id of the loaded source, sent with every state report. */
-    private var loadedStreamId: Long = 0L
-
-    /**
-     * Bumped on every load and stop.
-     *
-     * Each callback and posted block captures the epoch it belongs to, so work
-     * queued by a previous track cannot report state for the current one.
-     */
-    private var loadEpoch: Long = 0L
+    /** Main-thread-only active player listener for the current epoch. */
     private var activeListener: Player.Listener? = null
+    /** Main-thread-only lifecycle and offload flags controlling progress polling. */
+    private var appForeground = true
+    private var sleepingForOffload = false
+    @Volatile private var offloadSleepListener: ((Boolean) -> Unit)? = null
 
     /**
      * Fails a load whose source never reaches READY or ERROR.
@@ -63,21 +106,21 @@ class ExoAudioBackend(context: Context) {
      * Media3 reports neither success nor failure while a data source stalls, so
      * without an upper bound Core would sit in `buffering` forever after a
      * black-holed request. The runnable is replaced on every load and removed on
-     * stop, and it re-checks the epoch before touching state.
+     * stop, and it re-checks the epoch before touching state. Confined to main thread.
      */
     private var prepareTimeoutTask: Runnable? = null
 
     private val progressUpdater = object : Runnable {
         override fun run() {
-            if (isPlaying) {
-                currentPositionMs = exoPlayer.currentPosition
-                val playerDuration = exoPlayer.duration
-                if (playerDuration != C.TIME_UNSET) {
-                    durationMs = playerDuration
-                }
-                reportState()
-                mainHandler.postDelayed(this, PROGRESS_UPDATE_INTERVAL_MS)
+            if (!ExoProgressPollingPolicy.shouldPoll(isPlaying, appForeground, sleepingForOffload)) return
+            val streamId = coordinator.streamIdForProgressReport() ?: return
+            currentPositionMs = exoPlayer.currentPosition
+            val playerDuration = exoPlayer.duration
+            if (playerDuration != C.TIME_UNSET) {
+                durationMs = playerDuration
             }
+            reportState(streamId = streamId)
+            mainHandler.postDelayed(this, PROGRESS_UPDATE_INTERVAL_MS)
         }
     }
 
@@ -95,7 +138,7 @@ class ExoAudioBackend(context: Context) {
         exoPlayer = ExoPlayer.Builder(appContext, renderersFactory, mediaSourceFactory)
             .setLooper(Looper.getMainLooper())
             .setAudioAttributes(attributes, /* handleAudioFocus = */ false)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(C.WAKE_MODE_NONE)
             .build()
 
         // ExoPlayer only allows its configuration to be touched on its application (main) looper.
@@ -114,10 +157,57 @@ class ExoAudioBackend(context: Context) {
 
             exoPlayer.addAudioOffloadListener(object : ExoPlayer.AudioOffloadListener {
                 override fun onSleepingForOffloadChanged(isSleepingForOffload: Boolean) {
-                    // ExoPlayer playback thread sleeping state changed
+                    val wasSleeping = sleepingForOffload
+                    sleepingForOffload = isSleepingForOffload
+                    offloadSleepListener?.invoke(isSleepingForOffload)
+                    if (wasSleeping && !isSleepingForOffload && isPlaying) {
+                        reportCurrentPositionIfActive()
+                    }
+                    syncProgressPolling(immediate = false)
                 }
             })
         }
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        mainHandler.post {
+            val wasForeground = appForeground
+            appForeground = foreground
+            if (!wasForeground && foreground && isPlaying) {
+                reportCurrentPositionIfActive()
+            }
+            syncProgressPolling(immediate = false)
+        }
+    }
+
+    fun setOffloadSleepListener(listener: ((Boolean) -> Unit)?) {
+        offloadSleepListener = listener
+        if (listener != null) {
+            mainHandler.post { listener(sleepingForOffload) }
+        }
+    }
+
+    private fun updateSleepingForOffload(sleeping: Boolean) {
+        if (sleepingForOffload == sleeping) return
+        sleepingForOffload = sleeping
+        offloadSleepListener?.invoke(sleeping)
+    }
+
+    private fun syncProgressPolling(immediate: Boolean) {
+        mainHandler.removeCallbacks(progressUpdater)
+        if (!ExoProgressPollingPolicy.shouldPoll(isPlaying, appForeground, sleepingForOffload)) return
+        if (immediate) mainHandler.post(progressUpdater)
+        else mainHandler.postDelayed(progressUpdater, PROGRESS_UPDATE_INTERVAL_MS)
+    }
+
+    private fun reportCurrentPositionIfActive() {
+        val streamId = coordinator.streamIdForProgressReport() ?: return
+        currentPositionMs = exoPlayer.currentPosition
+        val playerDuration = exoPlayer.duration
+        if (playerDuration != C.TIME_UNSET) {
+            durationMs = playerDuration
+        }
+        reportState(streamId = streamId)
     }
 
     /**
@@ -127,11 +217,11 @@ class ExoAudioBackend(context: Context) {
      * callback queued for the previous track can arrive after a new `load()`.
      * Each listener checks its own epoch and drops stale reports.
      */
-    private fun attachListener(epoch: Long) {
+    private fun attachListener(epoch: Long, streamId: Long) {
         activeListener?.let { exoPlayer.removeListener(it) }
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (epoch != loadEpoch) return
+                if (!coordinator.isCurrent(epoch)) return
                 if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                     clearPrepareTimeout()
                 }
@@ -143,31 +233,30 @@ class ExoAudioBackend(context: Context) {
                         durationMs = playerDuration
                     }
                 }
+                if (isEnded) updateSleepingForOffload(false)
                 currentPositionMs = exoPlayer.currentPosition
-                reportState()
+                reportState(streamId = streamId)
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
-                if (epoch != loadEpoch) return
+                if (!coordinator.isCurrent(epoch)) return
                 isPlaying = playing
+                if (!playing) updateSleepingForOffload(false)
                 currentPositionMs = exoPlayer.currentPosition
-                reportState()
-                if (playing) {
-                    mainHandler.removeCallbacks(progressUpdater)
-                    mainHandler.post(progressUpdater)
-                } else {
-                    mainHandler.removeCallbacks(progressUpdater)
-                }
+                reportState(streamId = streamId)
+                syncProgressPolling(immediate = false)
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (epoch != loadEpoch) return
+                if (!coordinator.isCurrent(epoch)) return
                 clearPrepareTimeout()
+                updateSleepingForOffload(false)
                 errorKind = classifyError(error)
                 lastError = error.message
                 isPlaying = false
                 isBuffering = false
-                reportState()
+                syncProgressPolling(immediate = false)
+                reportState(streamId = streamId)
             }
         }
         activeListener = listener
@@ -179,17 +268,17 @@ class ExoAudioBackend(context: Context) {
         prepareTimeoutTask = null
     }
 
-    private fun schedulePrepareTimeout(epoch: Long) {
+    private fun schedulePrepareTimeout(epoch: Long, streamId: Long) {
         clearPrepareTimeout()
         val timeout = Runnable {
-            if (epoch != loadEpoch) return@Runnable
+            if (!coordinator.isCurrent(epoch)) return@Runnable
             if (errorKind != null || isEnded) return@Runnable
             if (!isBuffering) return@Runnable
             errorKind = KIND_SOURCE
             lastError = "Media3 did not prepare the source within ${PREPARE_TIMEOUT_MS / 1_000}s"
             isBuffering = false
             isPlaying = false
-            reportState()
+            reportState(streamId = streamId)
         }
         prepareTimeoutTask = timeout
         mainHandler.postDelayed(timeout, PREPARE_TIMEOUT_MS)
@@ -200,34 +289,34 @@ class ExoAudioBackend(context: Context) {
         durationHintMs: Long,
         configurePlayer: () -> Unit,
     ): Boolean {
-        val epoch = ++loadEpoch
-        clearPrepareTimeout()
-        loadedStreamId = streamId
-        lastError = null
-        errorKind = null
-
+        val ticket = coordinator.beginLoad(streamId)
         mainHandler.post {
-            if (epoch != loadEpoch) return@post
+            clearPrepareTimeout()
+            mainHandler.removeCallbacks(progressUpdater)
+            if (!coordinator.applyLoadOnMain(ticket)) return@post
 
+            updateSleepingForOffload(false)
+            lastError = null
+            errorKind = null
             isEnded = false
             isPlaying = false
             isBuffering = true
             currentPositionMs = 0L
             durationMs = if (durationHintMs > 0L) durationHintMs else C.TIME_UNSET
 
-            attachListener(epoch)
+            attachListener(ticket.epoch, ticket.streamId)
             try {
                 configurePlayer()
                 exoPlayer.prepare()
-                reportState()
-                schedulePrepareTimeout(epoch)
+                reportState(streamId = ticket.streamId)
+                schedulePrepareTimeout(ticket.epoch, ticket.streamId)
             } catch (error: RuntimeException) {
                 clearPrepareTimeout()
                 errorKind = KIND_SOURCE
                 lastError = sanitizePlaybackError(error)
                 isBuffering = false
                 isPlaying = false
-                reportState()
+                reportState(streamId = ticket.streamId)
             }
         }
         return true
@@ -279,27 +368,35 @@ class ExoAudioBackend(context: Context) {
             exoPlayer.setMediaSource(protectedSourceFactory.createMediaSource(mediaItem))
         }
     }
+
     fun play() {
+        val epoch = coordinator.currentEpoch()
         mainHandler.post {
+            if (!coordinator.isCurrent(epoch)) return@post
             exoPlayer.play()
         }
     }
 
     fun pause() {
+        val epoch = coordinator.currentEpoch()
         mainHandler.post {
+            if (!coordinator.isCurrent(epoch)) return@post
+            updateSleepingForOffload(false)
             exoPlayer.pause()
         }
     }
 
     fun stop() {
-        loadEpoch += 1
-        clearPrepareTimeout()
+        val epoch = coordinator.beginStop()
         mainHandler.post {
+            clearPrepareTimeout()
             mainHandler.removeCallbacks(progressUpdater)
-            exoPlayer.stop()
-            exoPlayer.clearMediaItems()
+            updateSleepingForOffload(false)
             activeListener?.let { exoPlayer.removeListener(it) }
             activeListener = null
+            val stoppedStreamId = coordinator.applyStopOnMain(epoch) ?: return@post
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
             isPlaying = false
             isBuffering = false
             isEnded = false
@@ -307,7 +404,7 @@ class ExoAudioBackend(context: Context) {
             durationMs = C.TIME_UNSET
             lastError = null
             errorKind = null
-            reportState(clearDuration = true)
+            reportState(streamId = stoppedStreamId, clearDuration = true)
         }
     }
 
@@ -324,12 +421,12 @@ class ExoAudioBackend(context: Context) {
     fun currentPositionForUiMs(): Long = exoPlayer.currentPosition.coerceAtLeast(0L)
 
     fun seek(positionMs: Long) {
-        val epoch = loadEpoch
+        val epoch = coordinator.currentEpoch()
         mainHandler.post {
-            if (epoch != loadEpoch) return@post
+            if (!coordinator.isCurrent(epoch)) return@post
             exoPlayer.seekTo(positionMs)
             currentPositionMs = positionMs
-            reportState()
+            reportState(streamId = coordinator.activeStreamId)
         }
     }
 
@@ -340,15 +437,20 @@ class ExoAudioBackend(context: Context) {
     }
 
     fun release() {
+        coordinator.beginStop()
         mainHandler.post {
+            clearPrepareTimeout()
             mainHandler.removeCallbacks(progressUpdater)
+            updateSleepingForOffload(false)
+            activeListener?.let { exoPlayer.removeListener(it) }
+            activeListener = null
             exoPlayer.release()
         }
     }
 
-    private fun reportState(clearDuration: Boolean = false) {
+    private fun reportState(streamId: Long, clearDuration: Boolean = false) {
         CoreManager.reportAudioState(
-            streamId = loadedStreamId,
+            streamId = streamId,
             positionMs = currentPositionMs,
             durationMs = if (clearDuration || durationMs == C.TIME_UNSET) {
                 DURATION_UNSET_SENTINEL

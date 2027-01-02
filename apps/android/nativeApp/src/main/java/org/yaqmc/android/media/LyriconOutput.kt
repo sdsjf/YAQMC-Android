@@ -21,11 +21,27 @@ import org.json.JSONObject
 import org.yaqmc.android.BuildConfig
 import org.yaqmc.android.R
 import org.yaqmc.android.core.CoreManager
+import org.yaqmc.android.core.CorePlayerSnapshotBus
+import org.yaqmc.android.core.LyricsCacheKey
+import org.yaqmc.android.core.ParsedPlayerSnapshot
+import org.yaqmc.android.core.SharedLyricsCache
+import org.yaqmc.android.core.fetchLyricsViaCore
 import org.yaqmc.android.nativeui.Lyrics
 import org.yaqmc.android.nativeui.NativeLyricPreferences
-import org.yaqmc.android.nativeui.NativeModels
 import org.yaqmc.android.nativeui.objects
 import org.yaqmc.android.nativeui.text
+
+internal enum class LyriconSyncTarget {
+    NONE,
+    TRACK_METADATA,
+    FULL_LYRICS,
+}
+
+internal fun lyriconReconnectTarget(hasTrack: Boolean, hasLyrics: Boolean): LyriconSyncTarget = when {
+    !hasTrack -> LyriconSyncTarget.NONE
+    hasLyrics -> LyriconSyncTarget.FULL_LYRICS
+    else -> LyriconSyncTarget.TRACK_METADATA
+}
 
 /**
  * Lyricon (词幕) 歌词提供端。
@@ -37,10 +53,15 @@ import org.yaqmc.android.nativeui.text
 internal class LyriconOutput(
     context: Context,
     private val preferences: SharedPreferences,
-) : CoreManager.Callback {
+) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lyricsRequestSerial = AtomicLong()
+    private val snapshotListener: (ParsedPlayerSnapshot) -> Unit = { parsed ->
+        mainHandler.post { if (enabled) handleSnapshot(parsed.json) }
+    }
+    private var cancelReadyWait: (() -> Unit)? = null
+    private var cancelLyricsWait: (() -> Unit)? = null
     private var enabled = false
     private var provider: LyriconProvider? = null
     private var lyricPreferences = readLyricPreferences()
@@ -57,11 +78,15 @@ internal class LyriconOutput(
         if (value == enabled) return
         enabled = value
         if (value) {
-            CoreManager.addCallback(this)
+            CorePlayerSnapshotBus.addListener(snapshotListener)
             registerProvider()
             requestSnapshot()
         } else {
-            CoreManager.removeCallback(this)
+            CorePlayerSnapshotBus.removeListener(snapshotListener)
+            cancelReadyWait?.invoke()
+            cancelReadyWait = null
+            cancelLyricsWait?.invoke()
+            cancelLyricsWait = null
             releaseProvider()
             resetTrack()
         }
@@ -79,15 +104,18 @@ internal class LyriconOutput(
         mainHandler.removeCallbacksAndMessages(null)
     }
 
-    override fun onCoreResponse(id: Long, json: String) = Unit
-
-    override fun onCoreEvent(sequence: Long, channel: String, json: String) {
-        if (!enabled || channel != "player://snapshot") return
-        val snapshot = runCatching { JSONObject(json) }.getOrNull() ?: return
-        mainHandler.post { if (enabled) handleSnapshot(snapshot) }
-    }
-
     private fun requestSnapshot() {
+        cancelReadyWait?.invoke()
+        cancelReadyWait = null
+        if (!CoreManager.isReady()) {
+            cancelReadyWait = CoreManager.whenReady {
+                mainHandler.post {
+                    cancelReadyWait = null
+                    if (enabled) requestSnapshot()
+                }
+            }
+            return
+        }
         runCatching {
             CoreManager.invoke("player_snapshot", "{}", onResponse = { json ->
                 val result = runCatching { JSONObject(json).optJSONObject("result") }.getOrNull()
@@ -108,10 +136,13 @@ internal class LyriconOutput(
         runCatching { created.register() }
         runCatching {
             created.service.addConnectionListener {
-                onConnected { log("connected") }
+                onConnected {
+                    log("connected")
+                    mainHandler.post { if (enabled) repushSongAndState() }
+                }
                 onReconnected {
                     log("reconnected")
-                    mainHandler.post { if (enabled) repushState() }
+                    mainHandler.post { if (enabled) repushSongAndState() }
                 }
                 onDisconnected { log("disconnected") }
                 onConnectTimeout { log("connect timeout") }
@@ -129,6 +160,8 @@ internal class LyriconOutput(
     }
 
     private fun resetTrack() {
+        cancelLyricsWait?.invoke()
+        cancelLyricsWait = null
         activeTrackKey = null
         activeTrack = null
         activeLyrics = null
@@ -146,6 +179,8 @@ internal class LyriconOutput(
         val track = queue?.optJSONObject(currentIndex(snapshot, queue))
         if (track == null) {
             if (activeTrackKey != null) {
+                cancelLyricsWait?.invoke()
+                cancelLyricsWait = null
                 activeTrackKey = null
                 activeTrack = null
                 activeLyrics = null
@@ -188,41 +223,45 @@ internal class LyriconOutput(
     }
 
     private fun beginTrack(key: String, track: JSONObject, snapshot: JSONObject) {
+        cancelLyricsWait?.invoke()
+        cancelLyricsWait = null
         activeTrackKey = key
         activeTrack = track
         activeLyrics = null
         val serial = lyricsRequestSerial.incrementAndGet()
         val (providerId, profileId) = trackProvider(track)
         val id = track.text("id")
-        val duration = track.optLong("durationMs").coerceAtLeast(0L)
         log("track id=$id title=${track.text("title")}")
+        publishTrackMetadata(track)
+        updatePlaybackState(snapshot, force = true)
+        if (id.isEmpty()) return
+        val cacheKey = LyricsCacheKey(providerId, profileId, id)
+        cancelLyricsWait = SharedLyricsCache.shared.getOrFetch(
+            key = cacheKey,
+            fetcher = { done -> fetchLyricsViaCore(cacheKey, done) },
+            onResult = { model ->
+                if (model != null) {
+                    mainHandler.post {
+                        if (enabled && serial == lyricsRequestSerial.get()) {
+                            cancelLyricsWait = null
+                            applyLyrics(model)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun publishTrackMetadata(track: JSONObject) {
         runCatching {
             provider?.player?.setSong(
                 LyriconSong(
-                    id = id,
+                    id = track.text("id"),
                     name = track.text("title"),
                     artist = trackArtists(track),
-                    duration = duration,
+                    duration = track.optLong("durationMs").coerceAtLeast(0L),
                     lyrics = emptyList(),
                 ),
-            )
-        }
-        updatePlaybackState(snapshot, force = true)
-        if (id.isEmpty()) return
-        runCatching {
-            CoreManager.invoke(
-                "provider_lyrics",
-                JSONObject().put("providerId", providerId).put("profileId", profileId).put("id", id).toString(),
-                onResponse = { response ->
-                    val document = runCatching {
-                        JSONObject(response).takeIf { it.optBoolean("ok") }?.optJSONObject("result")
-                    }.getOrNull()
-                    if (document != null) {
-                        mainHandler.post {
-                            if (enabled && serial == lyricsRequestSerial.get()) applyLyrics(document)
-                        }
-                    }
-                },
             )
         }
     }
@@ -230,8 +269,7 @@ internal class LyriconOutput(
     private fun trackArtists(track: JSONObject): String =
         track.optJSONArray("artists")?.objects().orEmpty().joinToString(" / ") { it.text("name") }
 
-    private fun applyLyrics(document: JSONObject) {
-        val model = runCatching { NativeModels.lyrics(document) }.getOrNull() ?: return
+    private fun applyLyrics(model: Lyrics) {
         activeLyrics = model
         publishSong(model)
     }
@@ -334,6 +372,15 @@ internal class LyriconOutput(
     private fun repushState() {
         val snapshot = lastSnapshot ?: return
         updatePlaybackState(snapshot, force = true)
+    }
+
+    private fun repushSongAndState() {
+        when (lyriconReconnectTarget(activeTrack != null, activeLyrics != null)) {
+            LyriconSyncTarget.FULL_LYRICS -> activeLyrics?.let(::publishSong)
+            LyriconSyncTarget.TRACK_METADATA -> activeTrack?.let(::publishTrackMetadata)
+            LyriconSyncTarget.NONE -> Unit
+        }
+        repushState()
     }
 
     private fun currentMediaPosition(snapshot: JSONObject): Long =

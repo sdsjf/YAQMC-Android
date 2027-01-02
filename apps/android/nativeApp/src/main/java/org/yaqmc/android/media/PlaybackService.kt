@@ -13,14 +13,75 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import org.yaqmc.android.BuildConfig
+import org.yaqmc.android.core.CoreManager
 import org.yaqmc.android.nativeui.NativePreferenceStore
+
+internal object PlaybackWakeLockPolicy {
+    fun shouldHoldWakeLock(
+        playbackResourcesHeld: Boolean,
+        awaitingInterruptionEnd: Boolean,
+        isSleepingForOffload: Boolean,
+    ): Boolean = playbackResourcesHeld && !awaitingInterruptionEnd && !isSleepingForOffload
+}
+
+internal class ServiceReadyWaiter<T>(
+    private val scheduleTimeout: (timeoutMs: Long, action: () -> Unit) -> () -> Unit,
+) {
+    private class Entry<T>(
+        val onReady: (T) -> Unit,
+        val onTimeout: () -> Unit,
+        var cancelTimeout: () -> Unit = {},
+        var completed: Boolean = false,
+    )
+
+    private val lock = Any()
+    private val queue = ArrayDeque<Entry<T>>()
+
+    fun awaitOrRun(current: T?, timeoutMs: Long, onReady: (T) -> Unit, onTimeout: () -> Unit) {
+        if (current != null) {
+            onReady(current)
+            return
+        }
+        val entry = Entry(onReady, onTimeout)
+        synchronized(lock) {
+            queue.addLast(entry)
+        }
+        entry.cancelTimeout = scheduleTimeout(timeoutMs) {
+            val shouldNotify = synchronized(lock) {
+                if (entry.completed) false
+                else {
+                    entry.completed = true
+                    queue.remove(entry)
+                    true
+                }
+            }
+            if (shouldNotify) entry.onTimeout()
+        }
+    }
+
+    fun onReady(value: T) {
+        val pending = mutableListOf<Entry<T>>()
+        synchronized(lock) {
+            while (queue.isNotEmpty()) {
+                val entry = queue.removeFirst()
+                if (!entry.completed) {
+                    entry.completed = true
+                    pending += entry
+                }
+            }
+        }
+        for (entry in pending) {
+            entry.cancelTimeout()
+            entry.onReady(value)
+        }
+    }
+}
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -32,8 +93,10 @@ class PlaybackService : MediaSessionService() {
     private val handler = Handler(Looper.getMainLooper())
     private val focusPolicy = AudioFocusPolicy()
     private var focusHeld = false
+    private var playbackResourcesHeld = false
+    private var sleepingForOffload = false
     private var noisyReceiverRegistered = false
-    private var shuttingDown = false
+    private var destroyed = false
     private lateinit var preferences: SharedPreferences
     private var stopModeMonitoring: (() -> Unit)? = null
     private var lyricon: LyriconOutput? = null
@@ -57,7 +120,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (focusPolicy.allowConcurrentPlayback || shuttingDown || focusRequest == null) return@OnAudioFocusChangeListener
+        if (focusPolicy.allowConcurrentPlayback || destroyed || focusRequest == null) return@OnAudioFocusChangeListener
         if (BuildConfig.DEBUG) android.util.Log.d("YAQMCFocus", "change=$change playbackIntent=${player?.hasPlaybackIntent()}")
         val focusChange = when (change) {
             AudioManager.AUDIOFOCUS_GAIN -> FocusChange.GAIN
@@ -93,6 +156,13 @@ class PlaybackService : MediaSessionService() {
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yaqmc:playback")
             .apply { setReferenceCounted(false) }
+        CoreManager.setOffloadSleepListener { sleeping ->
+            handler.post {
+                if (destroyed) return@post
+                sleepingForOffload = sleeping
+                refreshWakeLock()
+            }
+        }
         player = CorePlayer(
             Looper.getMainLooper(),
             ::requestAudioFocus,
@@ -121,17 +191,27 @@ class PlaybackService : MediaSessionService() {
             ContextCompat.RECEIVER_EXPORTED,
         )
         noisyReceiverRegistered = true
+        readyWaiter.onReady(this)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Media3's ongoing definition includes buffering, unlike Player.isPlaying.
-        if (!isPlaybackOngoing()) stopSelf()
+        if (!isPlaybackOngoing()) {
+            CoreManager.flushPlayReportAsync(timeoutMs = 2_500L) {
+                handler.post {
+                    if (!destroyed && !isPlaybackOngoing()) stopSelf()
+                }
+            }
+        } else {
+            CoreManager.flushPlayReportAsync(timeoutMs = 2_500L)
+        }
     }
 
     override fun onDestroy() {
-        shuttingDown = true
+        destroyed = true
+        CoreManager.setOffloadSleepListener(null)
         lyricon?.release()
         lyricon = null
         sessionLyrics?.release()
@@ -144,6 +224,8 @@ class PlaybackService : MediaSessionService() {
             noisyReceiverRegistered = false
         }
         abandonAudioFocus()
+        playbackResourcesHeld = false
+        sleepingForOffload = false
         updateWakeLock(false)
         session?.release()
         player?.close()
@@ -154,7 +236,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun prepareForRendererCommand(method: String): Pair<Boolean, Boolean> {
-        if (shuttingDown) return false to false
+        if (destroyed) return false to false
         val shouldStart = method != "player_toggle" || player?.hasPlaybackIntent() != true
         if (!shouldStart) { noteUserPause(); return true to false }
         if (!requestAudioFocus()) return false to false
@@ -219,14 +301,15 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun updatePlaybackResources(held: Boolean) {
+        playbackResourcesHeld = held
         updateCallMonitoring()
         // Keep the request registered during a temporary interruption so Android can return GAIN.
-        if (focusPolicy.awaitingFocusGain || focusPolicy.awaitingCallEnd) { updateWakeLock(false); return }
+        if (focusPolicy.awaitingFocusGain || focusPolicy.awaitingCallEnd) { refreshWakeLock(); return }
         if (held && !focusHeld && !requestAudioFocus()) {
             player?.pauseForSystem()
             return
         }
-        updateWakeLock(held)
+        refreshWakeLock()
         if (!held) abandonAudioFocus()
     }
 
@@ -236,27 +319,36 @@ class PlaybackService : MediaSessionService() {
         if (player?.hasPlaybackIntent() != true) abandonAudioFocus()
     }
 
+    private fun refreshWakeLock() {
+        val held = PlaybackWakeLockPolicy.shouldHoldWakeLock(
+            playbackResourcesHeld = playbackResourcesHeld,
+            awaitingInterruptionEnd = focusPolicy.awaitingFocusGain || focusPolicy.awaitingCallEnd,
+            isSleepingForOffload = sleepingForOffload,
+        )
+        updateWakeLock(held)
+    }
+
     private fun updateWakeLock(held: Boolean) {
         if (held && !wakeLock.isHeld) wakeLock.acquire()
         if (!held && wakeLock.isHeld) wakeLock.release()
     }
 
     private fun stopAfterCore() {
-        if (shuttingDown) return
-        shuttingDown = true
+        if (destroyed) return
         stopCallMonitoring()
         abandonAudioFocus()
+        playbackResourcesHeld = false
         updateWakeLock(false)
         stopSelf()
     }
 
     private fun updateLyricon() {
-        if (shuttingDown) return
+        if (destroyed) return
         lyricon?.setEnabled(NativePreferenceStore.readLyriconEnabled(preferences))
     }
 
     private fun updateConcurrentPlayback() {
-        if (shuttingDown) return
+        if (destroyed) return
         val enabled = NativePreferenceStore.readAllowConcurrentPlayback(preferences)
         if (enabled == focusPolicy.allowConcurrentPlayback) return
         focusPolicy.setAllowConcurrentPlayback(enabled)
@@ -265,7 +357,7 @@ class PlaybackService : MediaSessionService() {
         updateCallMonitoring()
     }
 
-    private fun shouldMonitorCalls(): Boolean = !shuttingDown &&
+    private fun shouldMonitorCalls(): Boolean = !destroyed &&
         (focusPolicy.allowConcurrentPlayback && player?.hasPlaybackIntent() == true || focusPolicy.awaitingCallEnd)
 
     private fun updateCallMonitoring() {
@@ -284,7 +376,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun checkCallMode() {
-        if (shuttingDown) return
+        if (destroyed) return
         applyFocusAction(focusPolicy.onCallStateChanged(isCallMode(audioManager.mode), player?.hasPlaybackIntent() == true))
         if (!shouldMonitorCalls()) stopCallMonitoring()
     }
@@ -304,6 +396,11 @@ class PlaybackService : MediaSessionService() {
         private const val START_TIMEOUT_MS = 2_000L
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile private var active: PlaybackService? = null
+        private val readyWaiter = ServiceReadyWaiter<PlaybackService> { timeoutMs, action ->
+            val runnable = Runnable { action() }
+            mainHandler.postDelayed(runnable, timeoutMs)
+            return@ServiceReadyWaiter { mainHandler.removeCallbacks(runnable) }
+        }
 
         private val PLAYBACK_START_METHODS = setOf(
             "continuation_start",
@@ -332,20 +429,22 @@ class PlaybackService : MediaSessionService() {
                 callback(false, false)
                 return
             }
-            val deadline = SystemClock.uptimeMillis() + START_TIMEOUT_MS
-            mainHandler.post(object : Runnable {
-                override fun run() {
-                    val service = active
-                    if (service != null) {
-                        val (allowed, prepared) = service.prepareForRendererCommand(method)
-                        callback(allowed, prepared)
-                    } else if (SystemClock.uptimeMillis() < deadline) {
-                        mainHandler.postDelayed(this, 20L)
-                    } else {
-                        callback(false, false)
-                    }
-                }
-            })
+            mainHandler.post {
+                val current = active?.takeUnless { it.destroyed }
+                readyWaiter.awaitOrRun(
+                    current = current,
+                    timeoutMs = START_TIMEOUT_MS,
+                    onReady = { service ->
+                        if (service.destroyed) {
+                            callback(false, false)
+                        } else {
+                            val (allowed, prepared) = service.prepareForRendererCommand(method)
+                            callback(allowed, prepared)
+                        }
+                    },
+                    onTimeout = { callback(false, false) },
+                )
+            }
         }
 
         fun cancelPreparedRendererPlayback() {
