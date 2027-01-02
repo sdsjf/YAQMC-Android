@@ -229,6 +229,7 @@ where
             tracing::warn!(target: "storage", error = %error, "queue persistence failed during shutdown");
         }
         self.core.player().stop_clock();
+        self.core.flush_play_report_on_shutdown().await;
         if graceful {
             // A clean journal is required for the next boot not to enter the
             // crash-recovery path.

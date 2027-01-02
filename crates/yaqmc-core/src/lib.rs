@@ -219,6 +219,16 @@ impl CoreHandle {
         self.is_shutdown.load(Ordering::Acquire)
     }
 
+    pub(crate) async fn flush_play_report_on_shutdown(&self) {
+        self.play_report.flush_on_shutdown(&self.services).await;
+    }
+
+    pub async fn flush_play_report(&self, timeout: std::time::Duration, only_if_paused: bool) {
+        self.play_report
+            .flush_pending(&self.services, timeout, only_if_paused)
+            .await;
+    }
+
     pub fn shutdown(&self) {
         if !self.is_shutdown.swap(true, Ordering::AcqRel) {
             self.comment_requests.cancel_all();
@@ -328,6 +338,10 @@ pub fn bootstrap_for_app(
         handle.subscribe_shutdown(),
     );
     handle.device_playback.start_sharing(&handle, &runtime);
+    handle
+        .services
+        .player
+        .add_event_observer(handle.play_report.clone());
     handle.play_report.clone().start(
         handle.services.clone(),
         handle.subscribe_shutdown(),

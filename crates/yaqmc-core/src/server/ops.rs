@@ -72,9 +72,14 @@ pub fn app_cache_stats(core: &CoreHandle, clear: bool) -> Result<AppCacheStats, 
     })
 }
 
-pub fn app_set_cache_limit(core: &CoreHandle, media_limit_bytes: u64) -> Result<AppCacheStats, String> {
+pub fn app_set_cache_limit(
+    core: &CoreHandle,
+    media_limit_bytes: u64,
+) -> Result<AppCacheStats, String> {
     if !crate::storage::is_valid_media_cache_limit(media_limit_bytes) {
-        return Err("mediaLimitBytes must be 0 (unlimited) or between 64 MiB and 64 GiB".to_owned());
+        return Err(
+            "mediaLimitBytes must be 0 (unlimited) or between 64 MiB and 64 GiB".to_owned(),
+        );
     }
     #[cfg(feature = "plugins")]
     let (component_bytes, component_entries) = core.plugins().inspect_component_cache(false)?;

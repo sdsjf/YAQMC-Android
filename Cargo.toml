@@ -18,3 +18,5 @@ strip = true
 
 [patch."https://github.com/YAQMC/YAQMC.git"]
 yaqmc-core = { path = "crates/yaqmc-core" }
+yaqmc-provider-api = { path = "crates/yaqmc-provider-api" }
+yaqmc-provider-qqmusic = { path = "crates/yaqmc-provider-qqmusic" }

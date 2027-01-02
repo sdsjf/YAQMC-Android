@@ -400,6 +400,63 @@ impl Default for AudioState {
     }
 }
 
+fn rollback_failed_load(
+    state: &Mutex<AudioState>,
+    current_stream_id: &AtomicI64,
+    stream_id: i64,
+    registered_sid: i64,
+) {
+    if registered_sid != 0 {
+        let _ = current_stream_id.compare_exchange(
+            registered_sid,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        retire_stream(registered_sid);
+    }
+    let mut st = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if st.active_stream_id == stream_id {
+        *st = AudioState::default();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_state_report(
+    st: &mut AudioState,
+    stream_id: i64,
+    position_ms: i64,
+    duration_ms: i64,
+    is_playing: bool,
+    is_buffering: bool,
+    is_ended: bool,
+    error_kind: Option<String>,
+    error: Option<String>,
+) -> bool {
+    if stream_id != st.active_stream_id {
+        return false;
+    }
+    let has_error = error.is_some() || error_kind.is_some();
+    st.position_ms = position_ms.max(0) as u64;
+    st.last_position_update = Instant::now();
+    if duration_ms < 0 {
+        st.duration_ms = None;
+    } else if duration_ms > 0 {
+        st.duration_ms = Some(duration_ms as u64);
+    }
+    st.playing = is_playing;
+    st.buffering = is_buffering;
+    st.ended = is_ended;
+    if is_ended {
+        st.playing = false;
+    }
+    st.error = error;
+    st.error_kind = error_kind;
+    is_ended || has_error
+}
+
 pub struct AndroidAudioEngine {
     vm: jni::JavaVM,
     callback: Global<JObject<'static>>,
@@ -445,10 +502,32 @@ impl AndroidAudioEngine {
             .map_err(|_| AudioEngineError::DecoderUnsupported)?;
         let endpoints = session.endpoints();
         let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        let duration_ms = source
+        let duration_ms_jlong = source
             .timeline_end_ms
             .map(|value| value.min(jlong::MAX as u64) as jlong)
             .unwrap_or(-1);
+        let generation = self.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let duration_ms = source.timeline_end_ms;
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *st = AudioState {
+                loaded: true,
+                playing: false,
+                paused: true,
+                ended: false,
+                buffering: true,
+                position_ms: 0,
+                last_position_update: Instant::now(),
+                duration_ms,
+                error: None,
+                error_kind: None,
+                source_generation: generation,
+                active_stream_id: stream_id,
+            };
+        }
         let ok = self
             .vm
             .attach_current_thread(|env| -> Result<bool, jni::errors::Error> {
@@ -462,39 +541,23 @@ impl AndroidAudioEngine {
                         JValue::Long(stream_id),
                         JValue::Object(&manifest),
                         JValue::Object(&license),
-                        JValue::Long(duration_ms),
+                        JValue::Long(duration_ms_jlong),
                     ],
                 )?
                 .z()
             })
-            .map_err(|_| AudioEngineError::OutputDeviceOpenFailed)?;
+            .map_err(|_| {
+                rollback_failed_load(&self.state, &self.current_stream_id, stream_id, 0);
+                AudioEngineError::OutputDeviceOpenFailed
+            })?;
         if !ok {
+            rollback_failed_load(&self.state, &self.current_stream_id, stream_id, 0);
             return Err(AudioEngineError::DecoderUnsupported);
         }
-        let generation = self.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self
             .protected_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
-        let duration_ms = source.timeline_end_ms;
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *st = AudioState {
-            loaded: true,
-            playing: false,
-            paused: true,
-            ended: false,
-            buffering: true,
-            position_ms: 0,
-            last_position_update: Instant::now(),
-            duration_ms,
-            error: None,
-            error_kind: None,
-            source_generation: generation,
-            active_stream_id: stream_id,
-        };
         Ok(AudioLoadMetadata {
             duration_ms,
             format: source.format,
@@ -528,13 +591,18 @@ impl AudioEngine for AndroidAudioEngine {
         }
         let _ = self.stop();
         let location = open_playback_stream(source)?;
-        let (stream_id, local_path) = match location {
+        let (stream_id, registered_sid, local_path) = match location {
             PlaybackStreamLocation::Local(path) => {
                 let prev_id = self.current_stream_id.swap(0, Ordering::Relaxed);
                 if prev_id != 0 {
                     retire_stream(prev_id);
                 }
-                (0, Some(path.to_string_lossy().to_string()))
+                let report_stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+                (
+                    report_stream_id,
+                    0_i64,
+                    Some(path.to_string_lossy().to_string()),
+                )
             }
             PlaybackStreamLocation::Stream {
                 reader,
@@ -547,11 +615,33 @@ impl AudioEngine for AndroidAudioEngine {
                 }
                 let sid = register_stream(reader, content_length, monitor);
                 self.current_stream_id.store(sid, Ordering::Relaxed);
-                (sid, None)
+                (sid, sid, None)
             }
         };
         let generation = self.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let format_str = source.format.as_str().to_owned();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *st = AudioState {
+                loaded: true,
+                playing: false,
+                paused: true,
+                ended: false,
+                buffering: true,
+                position_ms: 0,
+                last_position_update: Instant::now(),
+                duration_ms: source.timeline_end_ms,
+                error: None,
+                error_kind: None,
+                source_generation: generation,
+                // Reports carry the stream id they belong to, so a callback queued by
+                // the previous track is rejected instead of overwriting this source.
+                active_stream_id: stream_id,
+            };
+        }
 
         let ok = self
             .vm
@@ -575,35 +665,28 @@ impl AudioEngine for AndroidAudioEngine {
                     .z()?;
                 Ok(res)
             })
-            .map_err(|_| AudioEngineError::OutputDeviceOpenFailed)?;
+            .map_err(|_| {
+                rollback_failed_load(
+                    &self.state,
+                    &self.current_stream_id,
+                    stream_id,
+                    registered_sid,
+                );
+                AudioEngineError::OutputDeviceOpenFailed
+            })?;
 
         if !ok {
+            rollback_failed_load(
+                &self.state,
+                &self.current_stream_id,
+                stream_id,
+                registered_sid,
+            );
             return Err(AudioEngineError::DecoderUnsupported);
         }
 
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *st = AudioState {
-            loaded: true,
-            playing: false,
-            paused: true,
-            ended: false,
-            buffering: false,
-            position_ms: 0,
-            last_position_update: Instant::now(),
-            duration_ms: source.timeline_end_ms,
-            error: None,
-            error_kind: None,
-            source_generation: generation,
-            // Reports carry the stream id they belong to, so a callback queued by
-            // the previous track is rejected instead of overwriting this source.
-            active_stream_id: stream_id,
-        };
-
         Ok(AudioLoadMetadata {
-            duration_ms: None,
+            duration_ms: source.timeline_end_ms,
             format: source.format,
         })
     }
@@ -1126,6 +1209,9 @@ fn initialize(
     });
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(android_tokio_worker_threads(
+                std::thread::available_parallelism().ok().map(usize::from),
+            ))
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?,
@@ -1308,6 +1394,39 @@ pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeSetLifecycl
         };
         let is_background = state == "background";
         core.core.core().player().set_background_mode(is_background);
+        if is_background {
+            let core_handle = core.core.core_arc();
+            core.runtime.spawn(async move {
+                core_handle
+                    .flush_play_report(Duration::from_secs(25), true)
+                    .await;
+            });
+        }
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeFlushPlayReport(
+    mut env: EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    handle: jlong,
+    timeout_ms: jlong,
+) {
+    let _ = env.with_env(|_env| {
+        let core = cores()
+            .lock()
+            .ok()
+            .and_then(|registry| registry.get(&(handle as u64)).cloned());
+        let Some(core) = core else {
+            return Ok::<(), jni::errors::Error>(());
+        };
+        let clamped_ms = timeout_ms.clamp(500, 15_000) as u64;
+        core.runtime.block_on(
+            core.core
+                .core()
+                .flush_play_report(Duration::from_millis(clamped_ms), false),
+        );
         Ok(())
     });
 }
@@ -1357,39 +1476,30 @@ pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeReportAudio
         } else {
             Some(jstring(env, error_kind))
         };
-        let has_error = error_str.is_some() || error_kind_str.is_some();
 
-        let cores = match cores().lock() {
-            Ok(guard) => guard,
-            Err(_) => return Ok(()),
-        };
-        if let Some(core) = cores.get(&(handle as u64)) {
-            {
+        let core = cores()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&(handle as u64)).cloned());
+        if let Some(core) = core {
+            let should_wake = {
                 let mut st = match core.audio_state.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                // Drop reports from a data source that has already been replaced.
-                if stream_id != 0 && stream_id != st.active_stream_id {
-                    return Ok(());
-                }
-                st.position_ms = position_ms.max(0) as u64;
-                st.last_position_update = Instant::now();
-                if duration_ms < 0 {
-                    st.duration_ms = None;
-                } else if duration_ms > 0 {
-                    st.duration_ms = Some(duration_ms as u64);
-                }
-                st.playing = is_playing;
-                st.buffering = is_buffering;
-                st.ended = is_ended;
-                if is_ended {
-                    st.playing = false;
-                }
-                st.error = error_str;
-                st.error_kind = error_kind_str;
-            }
-            if is_ended || has_error {
+                apply_audio_state_report(
+                    &mut st,
+                    stream_id,
+                    position_ms,
+                    duration_ms,
+                    is_playing,
+                    is_buffering,
+                    is_ended,
+                    error_kind_str,
+                    error_str,
+                )
+            };
+            if should_wake {
                 core.core.core().player().wake_clock();
             }
         }
@@ -1407,6 +1517,31 @@ pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeStreamOpen(
     open_stream(stream_id, position)
 }
 
+const MAX_STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+fn android_tokio_worker_threads(available: Option<usize>) -> usize {
+    available.unwrap_or(4).clamp(2, 4)
+}
+
+thread_local! {
+    static STREAM_READ_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_stream_read_buffer<R>(chunk_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let bounded = chunk_len.min(MAX_STREAM_READ_CHUNK_BYTES);
+    STREAM_READ_BUFFER.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < bounded {
+                buf.resize(bounded, 0);
+            }
+            f(&mut buf[..bounded])
+        } else {
+            let mut fallback = vec![0u8; bounded];
+            f(&mut fallback[..bounded])
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeStreamRead(
     mut env: EnvUnowned<'_>,
@@ -1421,23 +1556,25 @@ pub extern "system" fn Java_org_yaqmc_android_core_CoreManager_nativeStreamRead(
     if length == 0 {
         return STREAM_OK_EOF;
     }
-    let mut temp_buf = vec![0u8; length.min(64 * 1024)];
-    let read = read_stream(stream_id, &mut temp_buf);
-    if read <= 0 {
-        return read;
-    }
-    let bytes = read as usize;
-    let res = env.with_env(|env| -> Result<(), jni::errors::Error> {
-        let slice: &[i8] =
-            unsafe { std::slice::from_raw_parts(temp_buf[..bytes].as_ptr().cast::<i8>(), bytes) };
-        buffer.set_region(env, offset as jsize, slice)?;
-        Ok(())
-    });
-    match res.into_outcome() {
-        jni::Outcome::Ok(_) => read,
-        // The bytes never reached Kotlin, so this must not look like EOF.
-        _ => STREAM_ERR_INTERNAL,
-    }
+    with_stream_read_buffer(length, |temp_buf| {
+        let read = read_stream(stream_id, temp_buf);
+        if read <= 0 {
+            return read;
+        }
+        let bytes = read as usize;
+        let res = env.with_env(|env| -> Result<(), jni::errors::Error> {
+            let slice: &[i8] = unsafe {
+                std::slice::from_raw_parts(temp_buf[..bytes].as_ptr().cast::<i8>(), bytes)
+            };
+            buffer.set_region(env, offset as jsize, slice)?;
+            Ok(())
+        });
+        match res.into_outcome() {
+            jni::Outcome::Ok(_) => read,
+            // The bytes never reached Kotlin, so this must not look like EOF.
+            _ => STREAM_ERR_INTERNAL,
+        }
+    })
 }
 
 #[no_mangle]
@@ -1865,6 +2002,70 @@ mod tests {
                 .await
                 .is_err());
             }
+
+            let duration_default = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "provider_play_report",
+                Some(json!({ "providerId": "qqmusic", "profileId": "default" })),
+            )
+            .await
+            .expect("provider_play_report default");
+            assert_eq!(duration_default["enabled"], false);
+            assert_eq!(duration_default["reportStatus"], "not-sent");
+
+            let recent_default = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "provider_recent_play_report",
+                Some(json!({ "providerId": "qqmusic", "profileId": "default" })),
+            )
+            .await
+            .expect("provider_recent_play_report default");
+            assert_eq!(recent_default["enabled"], false);
+            assert_eq!(recent_default["reportStatus"], "not-sent");
+
+            let recent_enabled = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "provider_recent_play_report",
+                Some(json!({
+                    "providerId": "qqmusic",
+                    "profileId": "default",
+                    "enabled": true
+                })),
+            )
+            .await
+            .expect("provider_recent_play_report enable");
+            assert_eq!(recent_enabled["enabled"], true);
+
+            let duration_still_off = dispatch(
+                &core,
+                &host,
+                WindowOrigin::Main,
+                "provider_play_report",
+                Some(json!({ "providerId": "qqmusic", "profileId": "default" })),
+            )
+            .await
+            .expect("provider_play_report still off");
+            assert_eq!(duration_still_off["enabled"], false);
+
+            let recent_denied = dispatch(
+                &core,
+                &host,
+                WindowOrigin::LyricsDesktop,
+                "provider_recent_play_report",
+                Some(json!({
+                    "providerId": "qqmusic",
+                    "profileId": "default",
+                    "enabled": false
+                })),
+            )
+            .await;
+            assert!(matches!(recent_denied, Err(DispatchError::Denied(_))));
         });
         core.shutdown();
         drop(core);
@@ -1881,10 +2082,171 @@ mod tests {
             .await
             .expect("reopened app_cache_stats");
             assert_eq!(stats["mediaLimitBytes"], 0);
+
+            let recent_persisted = dispatch(
+                &reopened,
+                &host,
+                WindowOrigin::Main,
+                "provider_recent_play_report",
+                Some(json!({ "providerId": "qqmusic", "profileId": "default" })),
+            )
+            .await
+            .expect("reopened provider_recent_play_report");
+            assert_eq!(recent_persisted["enabled"], true);
+
+            let duration_persisted = dispatch(
+                &reopened,
+                &host,
+                WindowOrigin::Main,
+                "provider_play_report",
+                Some(json!({ "providerId": "qqmusic", "profileId": "default" })),
+            )
+            .await
+            .expect("reopened provider_play_report");
+            assert_eq!(duration_persisted["enabled"], false);
         });
         reopened.shutdown();
         drop(reopened);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_state_report_rejects_mismatched_and_stale_zero_stream_ids() {
+        let mut state = AudioState {
+            loaded: true,
+            playing: true,
+            paused: false,
+            ended: false,
+            buffering: false,
+            position_ms: 1_234,
+            last_position_update: Instant::now(),
+            duration_ms: Some(10_000),
+            error: None,
+            error_kind: None,
+            source_generation: 2,
+            active_stream_id: 42,
+        };
+
+        assert!(!apply_audio_state_report(
+            &mut state,
+            41,
+            0,
+            -1,
+            false,
+            false,
+            true,
+            Some("source".to_owned()),
+            Some("old".to_owned()),
+        ));
+        assert!(!apply_audio_state_report(
+            &mut state, 0, 0, -1, false, false, false, None, None,
+        ));
+        assert!(state.playing);
+        assert_eq!(state.position_ms, 1_234);
+        assert_eq!(state.duration_ms, Some(10_000));
+        assert!(state.error.is_none());
+
+        assert!(apply_audio_state_report(
+            &mut state, 42, 9_999, 12_000, true, false, true, None, None,
+        ));
+        assert!(!state.playing);
+        assert!(state.ended);
+        assert_eq!(state.position_ms, 9_999);
+        assert_eq!(state.duration_ms, Some(12_000));
+
+        assert!(apply_audio_state_report(
+            &mut state,
+            42,
+            5_000,
+            12_000,
+            false,
+            false,
+            false,
+            Some("network".to_owned()),
+            Some("boom".to_owned()),
+        ));
+        assert_eq!(state.error_kind.as_deref(), Some("network"));
+        assert_eq!(state.error.as_deref(), Some("boom"));
+
+        state = AudioState::default();
+        assert!(!apply_audio_state_report(
+            &mut state, 42, 2_000, 10_000, true, false, false, None, None,
+        ));
+        assert!(!state.playing);
+        assert_eq!(state.position_ms, 0);
+        assert_eq!(state.active_stream_id, 0);
+    }
+
+    #[test]
+    fn rollback_failed_load_retires_stream_and_resets_state_without_clobbering_replacement() {
+        let sid = register_stream(Box::new(Cursor::new(vec![1_u8, 2, 3, 4])), 4, None);
+        let current_stream_id = AtomicI64::new(sid);
+        let state = Mutex::new(AudioState {
+            loaded: true,
+            active_stream_id: sid,
+            ..AudioState::default()
+        });
+
+        rollback_failed_load(&state, &current_stream_id, sid, sid);
+        assert_eq!(open_stream(sid, 0), STREAM_ERR_UNKNOWN_ID as i64);
+        assert_eq!(current_stream_id.load(Ordering::Acquire), 0);
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.loaded);
+            assert_eq!(st.active_stream_id, 0);
+        }
+
+        let old_sid = register_stream(Box::new(Cursor::new(vec![5_u8, 6])), 2, None);
+        let new_sid = register_stream(Box::new(Cursor::new(vec![7_u8, 8])), 2, None);
+        let current_stream_id = AtomicI64::new(new_sid);
+        let state = Mutex::new(AudioState {
+            loaded: true,
+            active_stream_id: new_sid,
+            ..AudioState::default()
+        });
+
+        rollback_failed_load(&state, &current_stream_id, old_sid, old_sid);
+        assert_eq!(open_stream(old_sid, 0), STREAM_ERR_UNKNOWN_ID as i64);
+        assert_eq!(current_stream_id.load(Ordering::Acquire), new_sid);
+        assert_eq!(open_stream(new_sid, 0), 2);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.loaded);
+            assert_eq!(st.active_stream_id, new_sid);
+        }
+        retire_stream(new_sid);
+    }
+
+    #[test]
+    fn android_tokio_worker_threads_clamps_between_two_and_four() {
+        assert_eq!(android_tokio_worker_threads(None), 4);
+        assert_eq!(android_tokio_worker_threads(Some(1)), 2);
+        assert_eq!(android_tokio_worker_threads(Some(2)), 2);
+        assert_eq!(android_tokio_worker_threads(Some(3)), 3);
+        assert_eq!(android_tokio_worker_threads(Some(4)), 4);
+        assert_eq!(android_tokio_worker_threads(Some(8)), 4);
+        assert_eq!(android_tokio_worker_threads(Some(16)), 4);
+    }
+
+    #[test]
+    fn with_stream_read_buffer_reuses_and_caps_buffer() {
+        let first_ptr = with_stream_read_buffer(1024, |buf| {
+            assert_eq!(buf.len(), 1024);
+            buf[0] = 7;
+            buf.as_ptr()
+        });
+        let second_ptr = with_stream_read_buffer(512, |buf| {
+            assert_eq!(buf.len(), 512);
+            buf.as_ptr()
+        });
+        assert_eq!(first_ptr, second_ptr);
+
+        with_stream_read_buffer(MAX_STREAM_READ_CHUNK_BYTES * 2, |buf| {
+            assert_eq!(buf.len(), MAX_STREAM_READ_CHUNK_BYTES);
+        });
+        with_stream_read_buffer(128, |buf| {
+            assert_eq!(buf.len(), 128);
+        });
     }
 }

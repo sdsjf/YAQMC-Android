@@ -467,8 +467,8 @@ impl PlayerCore {
 #[derive(Clone, Debug)]
 pub(crate) struct PlayReportSample {
     pub playback_state: PlaybackState,
-    pub is_playing: bool,
     pub position_ms: u64,
+    pub playback_duration_ms: Option<u64>,
     pub session_id: u64,
     pub last_seek_revision: u64,
     pub current_song: Option<Song>,
@@ -494,7 +494,7 @@ pub struct PlayerService {
     audio: Arc<dyn AudioEngine>,
     resolver: Arc<dyn PlaybackSourceResolver>,
     preparer: Arc<dyn MediaPreparer>,
-    event_observer: Mutex<Option<Arc<dyn PlayerEventObserver>>>,
+    event_observers: Mutex<Vec<Arc<dyn PlayerEventObserver>>>,
 }
 
 impl PlayerService {
@@ -524,7 +524,7 @@ impl PlayerService {
             audio,
             resolver,
             preparer,
-            event_observer: Mutex::new(None),
+            event_observers: Mutex::new(Vec::new()),
         }
     }
 
@@ -544,9 +544,16 @@ impl PlayerService {
 
     pub(crate) fn set_event_observer(&self, observer: Arc<dyn PlayerEventObserver>) {
         *self
-            .event_observer
+            .event_observers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = vec![observer];
+    }
+
+    pub(crate) fn add_event_observer(&self, observer: Arc<dyn PlayerEventObserver>) {
+        self.event_observers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(observer);
     }
 
     pub async fn snapshot(&self) -> PlayerSnapshot {
@@ -561,8 +568,8 @@ impl PlayerService {
             .is_some_and(|selection| !selection.preview);
         PlayReportSample {
             playback_state: core.playback_state,
-            is_playing: core.playback_state == PlaybackState::Playing,
             position_ms: core.position_ms,
+            playback_duration_ms: core.playback_duration_ms,
             session_id: core.session_id,
             last_seek_revision: self.seek_mailbox.current_revision(),
             current_song: core.current_song().cloned(),
@@ -2692,14 +2699,17 @@ impl PlayerService {
             timestamp_ms: unix_timestamp_ms(),
             data,
         };
-        let observer = self
-            .event_observer
+        let observers = self
+            .event_observers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let followup = observer.and_then(|observer| observer.observe(&event));
+        let followups: Vec<_> = observers
+            .into_iter()
+            .filter_map(|observer| observer.observe(&event))
+            .collect();
         let _ = self.events.send(event);
-        if let Some(followup) = followup {
+        for followup in followups {
             let _ = self.events.send(ApiEvent {
                 version: 1,
                 event_type: followup.event_type.to_owned(),

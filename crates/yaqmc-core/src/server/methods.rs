@@ -84,6 +84,7 @@ pub const CORE_DISPATCH_METHODS: &[&str] = &[
     "provider_device_playback_takeover",
     "provider_device_playback_sharing",
     "provider_play_report",
+    "provider_recent_play_report",
     "provider_recommendation_next",
     "provider_cache_artwork",
     "provider_set_preferred_quality",
@@ -554,6 +555,12 @@ fn authorize_method(
             origin,
         });
     }
+    if method_name == "provider_recent_play_report" {
+        return authorize(origin, "provider_play_report").map_err(|_| AclDenied {
+            method: method_name.to_owned(),
+            origin,
+        });
+    }
     authorize(origin, method_name)
 }
 
@@ -1010,6 +1017,19 @@ async fn invoke_core(
                 }
             };
             provider(core.play_report.configure(core, scope, enabled))
+        }
+        "provider_recent_play_report" => {
+            let scope = provider_scope(core, &params)?;
+            let enabled = match params.get("enabled") {
+                None => None,
+                Some(Value::Bool(value)) => Some(*value),
+                _ => {
+                    return Err(DispatchError::InvalidParams(
+                        "enabled must be a boolean".into(),
+                    ))
+                }
+            };
+            provider(core.play_report.configure_recent(core, scope, enabled))
         }
         "provider_recommendation_next" => {
             let ProviderNamedRequest::<yaqmc_provider_api::RecommendationRequest> {
@@ -2616,5 +2636,24 @@ mod tests {
         assert!(authorize_method(WindowOrigin::Main, "app_set_cache_limit").is_ok());
         assert!(authorize_method(WindowOrigin::Host, "app_set_cache_limit").is_ok());
         assert!(authorize_method(WindowOrigin::LyricsDesktop, "app_set_cache_limit").is_err());
+    }
+
+    #[test]
+    fn provider_recent_play_report_matches_provider_play_report_acl() {
+        for origin in [
+            WindowOrigin::Main,
+            WindowOrigin::Host,
+            WindowOrigin::LyricsDesktop,
+        ] {
+            assert_eq!(
+                authorize_method(origin, "provider_recent_play_report").is_ok(),
+                authorize_method(origin, "provider_play_report").is_ok()
+            );
+        }
+        assert!(authorize_method(WindowOrigin::Main, "provider_recent_play_report").is_ok());
+        assert!(authorize_method(WindowOrigin::Host, "provider_recent_play_report").is_ok());
+        assert!(
+            authorize_method(WindowOrigin::LyricsDesktop, "provider_recent_play_report").is_err()
+        );
     }
 }

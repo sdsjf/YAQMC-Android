@@ -2720,7 +2720,10 @@ mod tests {
         let data = root.path().join("data");
         let cache = root.path().join("cache");
         let storage = StorageService::open(data.clone(), cache.clone()).expect("open");
-        assert_eq!(storage.stats().expect("stats").media_limit_bytes, DEFAULT_MEDIA_CACHE_LIMIT);
+        assert_eq!(
+            storage.stats().expect("stats").media_limit_bytes,
+            DEFAULT_MEDIA_CACHE_LIMIT
+        );
         assert_eq!(storage.single_media_limit(), SINGLE_MEDIA_LIMIT);
 
         let updated = 1024 * 1024 * 1024;
@@ -2746,10 +2749,22 @@ mod tests {
 
         let forty_mb = 40 * 1024 * 1024;
         storage
-            .record_file("song:old", "media", "media/old.flac", forty_mb, Some("audio/flac"))
+            .record_file(
+                "song:old",
+                "media",
+                "media/old.flac",
+                forty_mb,
+                Some("audio/flac"),
+            )
             .expect("record old");
         storage
-            .record_file("song:new", "media", "media/new.flac", forty_mb, Some("audio/flac"))
+            .record_file(
+                "song:new",
+                "media",
+                "media/new.flac",
+                forty_mb,
+                Some("audio/flac"),
+            )
             .expect("record new");
         storage
             .connection
@@ -2777,15 +2792,23 @@ mod tests {
         assert_eq!(stats.media_entries, 1);
         assert!(!old_path.exists());
         assert!(new_path.exists());
-        assert!(storage.lookup_cached_file("song:old").expect("lookup old").is_none());
-        assert!(storage.lookup_cached_file("song:new").expect("lookup new").is_some());
+        assert!(storage
+            .lookup_cached_file("song:old")
+            .expect("lookup old")
+            .is_none());
+        assert!(storage
+            .lookup_cached_file("song:new")
+            .expect("lookup new")
+            .is_some());
     }
 
     #[test]
     fn unlimited_media_cache_skips_eviction_and_rejects_invalid_limits() {
         let storage = StorageService::temporary();
         assert!(storage.set_media_cache_limit(1024).is_err());
-        assert!(storage.set_media_cache_limit(MAX_MEDIA_CACHE_LIMIT + 1).is_err());
+        assert!(storage
+            .set_media_cache_limit(MAX_MEDIA_CACHE_LIMIT + 1)
+            .is_err());
         assert_eq!(storage.media_cache_limit(), DEFAULT_MEDIA_CACHE_LIMIT);
 
         let stats = storage.set_media_cache_limit(0).expect("set unlimited");
@@ -2794,7 +2817,13 @@ mod tests {
         assert_eq!(storage.encrypted_media_limit(), MAX_SINGLE_MEDIA_LIMIT);
 
         storage
-            .record_file("song:big", "media", "media/big.flac", 2 * 1024 * 1024 * 1024, None)
+            .record_file(
+                "song:big",
+                "media",
+                "media/big.flac",
+                2 * 1024 * 1024 * 1024,
+                None,
+            )
             .expect("record big");
         storage
             .enforce_file_limit("media", storage.media_cache_limit())
