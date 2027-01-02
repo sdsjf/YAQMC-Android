@@ -15,58 +15,101 @@ internal class MobileLoginLeaseRegistry(
         val deadlineMs: Long,
     )
 
+    private val lock = Any()
     private val attempts = mutableMapOf<Pair<String, String>, Attempt>()
     private val tasks = mutableMapOf<Pair<String, String>, Runnable>()
     private fun key(attempt: Attempt) = attempt.providerId to attempt.attemptId
 
-    fun hasProvider(providerId: String) = attempts.values.any { it.providerId == providerId }
+    fun hasProvider(providerId: String) = synchronized(lock) {
+        attempts.values.any { it.providerId == providerId }
+    }
 
     fun adopt(attempt: Attempt) {
-        val current = attempts[key(attempt)]
-        if (current != null && current.ownerLeaseId == attempt.ownerLeaseId) return
-        attempts.values.filter { it.providerId == attempt.providerId }.toList().forEach(::stop)
-        attempts[key(attempt)] = attempt
+        val removedTasks: List<Runnable>
+        val initialTask: Runnable
+        synchronized(lock) {
+            val attemptKey = key(attempt)
+            val current = attempts[attemptKey]
+            if (current != null && current.ownerLeaseId == attempt.ownerLeaseId) return
+            val obsoleteKeys = attempts.entries
+                .filter { it.value.providerId == attempt.providerId }
+                .map { it.key }
+            removedTasks = obsoleteKeys.mapNotNull { obsoleteKey ->
+                attempts.remove(obsoleteKey)
+                tasks.remove(obsoleteKey)
+            }
+            attempts[attemptKey] = attempt
+            initialTask = Runnable { renew(attempt) }
+            tasks[attemptKey] = initialTask
+        }
+        removedTasks.forEach(unschedule)
         event(attempt, "owner-attached", null)
-        enqueue(attempt, 0)
+        schedule(initialTask, 0)
     }
 
     fun lifecycle(state: String) {
-        attempts.values.forEach { event(it, "lifecycle", state) }
-    }
-
-    private fun enqueue(attempt: Attempt, delay: Long) {
-        if (attempts[key(attempt)] !== attempt) return
-        tasks.remove(key(attempt))?.let(unschedule)
-        val task = Runnable { renew(attempt) }
-        tasks[key(attempt)] = task
-        schedule(task, delay)
+        val snapshot = synchronized(lock) { attempts.values.toList() }
+        snapshot.forEach { event(it, "lifecycle", state) }
     }
 
     private fun renew(attempt: Attempt) {
-        if (attempts[key(attempt)] !== attempt) return
-        if (now() >= attempt.deadlineMs) {
+        val expiredTask: Runnable?
+        val shouldHeartbeat: Boolean
+        synchronized(lock) {
+            val attemptKey = key(attempt)
+            if (attempts[attemptKey] !== attempt) return
+            if (now() >= attempt.deadlineMs) {
+                attempts.remove(attemptKey)
+                expiredTask = tasks.remove(attemptKey)
+                shouldHeartbeat = false
+            } else {
+                expiredTask = null
+                shouldHeartbeat = true
+            }
+        }
+        if (!shouldHeartbeat) {
+            expiredTask?.let(unschedule)
             event(attempt, "owner-deadline", null)
-            stop(attempt)
             return
         }
         heartbeat(attempt) { state, id, lease ->
             // A response queued before a retry must never revive the previous owner.
-            if (attempts[key(attempt)] !== attempt) return@heartbeat
-            if (state == null) {
-                enqueue(attempt, 1_000)
-            } else if (state in ACTIVE_STATES && id == attempt.attemptId && lease == attempt.ownerLeaseId) {
-                enqueue(attempt, 2_000)
+            val previousTask: Runnable?
+            val nextTask: Runnable?
+            val nextDelay: Long
+            var finishedState: String? = null
+            synchronized(lock) {
+                val attemptKey = key(attempt)
+                if (attempts[attemptKey] !== attempt) return@heartbeat
+                when {
+                    state == null -> {
+                        previousTask = tasks.remove(attemptKey)
+                        nextTask = Runnable { renew(attempt) }
+                        tasks[attemptKey] = nextTask
+                        nextDelay = 1_000L
+                    }
+                    state in ACTIVE_STATES && id == attempt.attemptId && lease == attempt.ownerLeaseId -> {
+                        previousTask = tasks.remove(attemptKey)
+                        nextTask = Runnable { renew(attempt) }
+                        tasks[attemptKey] = nextTask
+                        nextDelay = 2_000L
+                    }
+                    else -> {
+                        attempts.remove(attemptKey)
+                        previousTask = tasks.remove(attemptKey)
+                        nextTask = null
+                        nextDelay = 0L
+                        finishedState = state
+                    }
+                }
+            }
+            previousTask?.let(unschedule)
+            if (nextTask != null) {
+                schedule(nextTask, nextDelay)
             } else {
-                event(attempt, "owner-finished", state)
-                stop(attempt)
+                event(attempt, "owner-finished", finishedState)
             }
         }
-    }
-
-    private fun stop(attempt: Attempt) {
-        if (attempts[key(attempt)] !== attempt) return
-        attempts.remove(key(attempt))
-        tasks.remove(key(attempt))?.let(unschedule)
     }
 
     companion object {

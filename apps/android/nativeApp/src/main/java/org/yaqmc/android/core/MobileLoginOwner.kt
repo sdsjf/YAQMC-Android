@@ -9,7 +9,7 @@ import org.json.JSONObject
 /** UI-independent lease state. Contains no Activity, WebView or credential reference and dies with the process. */
 object MobileLoginOwner {
     private val handler = Handler(Looper.getMainLooper())
-    private var foreground = false
+    @Volatile private var foreground = false
     private val registry = MobileLoginLeaseRegistry(
         schedule = { task, delay -> handler.postDelayed(task, delay) },
         unschedule = handler::removeCallbacks,

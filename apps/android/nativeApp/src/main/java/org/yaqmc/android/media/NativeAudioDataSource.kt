@@ -78,27 +78,48 @@ class NativeAudioDataSource(private val streamId: Long) : BaseDataSource(/* isNe
 }
 
 @OptIn(UnstableApi::class)
+internal class TransferListenerForwarder {
+    private val listeners = mutableListOf<TransferListener>()
+
+    fun add(listener: TransferListener, activeDelegate: DataSource? = null) {
+        if (listener in listeners) return
+        listeners += listener
+        activeDelegate?.addTransferListener(listener)
+    }
+
+    fun attachAll(target: DataSource) {
+        listeners.forEach { target.addTransferListener(it) }
+    }
+}
+
+internal fun parseYaqmcStreamId(scheme: String?, lastPathSegment: String?, host: String?): Long? {
+    if (scheme != "yaqmc-stream") return null
+    return lastPathSegment?.toLongOrNull() ?: host?.toLongOrNull()
+}
+
+@OptIn(UnstableApi::class)
 class NativeAudioDataSourceFactory(
     private val defaultFactory: DataSource.Factory,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource {
         return object : DataSource {
             private var activeDelegate: DataSource? = null
+            private val forwarder = TransferListenerForwarder()
 
             override fun addTransferListener(transferListener: TransferListener) {
-                defaultFactory.createDataSource().addTransferListener(transferListener)
+                forwarder.add(transferListener, activeDelegate)
             }
 
             override fun open(dataSpec: DataSpec): Long {
                 val uri = dataSpec.uri
                 val dataSource = if (uri.scheme == "yaqmc-stream") {
-                    val streamId = uri.lastPathSegment?.toLongOrNull()
-                        ?: uri.host?.toLongOrNull()
+                    val streamId = parseYaqmcStreamId(uri.scheme, uri.lastPathSegment, uri.host)
                         ?: throw IOException("Invalid yaqmc-stream URI: $uri")
                     NativeAudioDataSource(streamId)
                 } else {
                     defaultFactory.createDataSource()
                 }
+                forwarder.attachAll(dataSource)
                 activeDelegate = dataSource
                 return dataSource.open(dataSpec)
             }

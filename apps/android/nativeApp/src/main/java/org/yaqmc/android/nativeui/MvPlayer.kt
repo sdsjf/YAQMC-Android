@@ -12,13 +12,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -26,7 +31,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import org.yaqmc.android.R
 
 /**
@@ -45,6 +52,8 @@ internal fun MvPage(model: NativeViewModel) {
     val duration = video.optLong("durationMs")
     val playCount = video.optLong("playCount")
     val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
             setAudioAttributes(
@@ -59,16 +68,38 @@ internal fun MvPage(model: NativeViewModel) {
     var mediaDuration by remember { mutableStateOf(0L) }
     var failure by remember { mutableStateOf<PlaybackException?>(null) }
 
-    DisposableEffect(player) {
+    DisposableEffect(lifecycle, player) {
+        val syncProgress = {
+            position = player.currentPosition.coerceAtLeast(0)
+            mediaDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: duration
+        }
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+                syncProgress()
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 buffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+                    syncProgress()
+                }
+            }
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                syncProgress()
             }
             override fun onPlayerError(error: PlaybackException) { failure = error }
         }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) player.pause()
+        }
         player.addListener(listener)
+        lifecycle.addObserver(observer)
         onDispose {
+            lifecycle.removeObserver(observer)
             player.removeListener(listener)
             player.clearVideoSurface()
             player.release()
@@ -81,11 +112,16 @@ internal fun MvPage(model: NativeViewModel) {
             player.prepare()
         }
     }
-    LaunchedEffect(playing, streamUrl) {
-        while (true) {
-            position = player.currentPosition.coerceAtLeast(0)
-            mediaDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: duration
-            delay(250)
+    LaunchedEffect(playing, streamUrl, lifecycle) {
+        position = player.currentPosition.coerceAtLeast(0)
+        mediaDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: duration
+        if (!playing) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                position = player.currentPosition.coerceAtLeast(0)
+                mediaDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: duration
+                delay(250)
+            }
         }
     }
 
@@ -103,7 +139,7 @@ internal fun MvPage(model: NativeViewModel) {
             if (streamUrl.isNotBlank()) {
                 AndroidView(factory = { view ->
                     SurfaceView(view).also { player.setVideoSurfaceView(it) }
-                }, modifier = Modifier.fillMaxSize())
+                }, update = { it.keepScreenOn = playing }, modifier = Modifier.fillMaxSize())
             }
             if (buffering) CircularWavyProgressIndicator(Modifier.size(44.dp), color = Color.White)
             if (!playing && streamUrl.isNotBlank()) IconButton(onClick = {
@@ -138,7 +174,7 @@ internal fun MvPage(model: NativeViewModel) {
             }
             Text(title.ifBlank { stringResource(R.string.native_mv) }, style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (artist.isNotBlank()) Text(artist, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            val views = if (playCount > 0) stringResource(R.string.native_mv_views, compactCount(playCount)) else ""
+            val views = if (playCount > 0) stringResource(R.string.native_mv_views, compactCount(playCount, locale)) else ""
             Text(listOf(formatTime(duration), views).filter(String::isNotBlank).joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             failure?.let { Text(stringResource(R.string.native_playback_unavailable), color = MaterialTheme.colorScheme.error) }
@@ -147,14 +183,14 @@ internal fun MvPage(model: NativeViewModel) {
     }
 }
 
-private fun compactCount(value: Long): String {
-    val chinese = java.util.Locale.getDefault().language == "zh"
+internal fun compactCount(value: Long, locale: Locale = Locale.getDefault()): String {
+    val chinese = locale.language == "zh"
     return when {
-        chinese && value >= 100_000_000 -> String.format(java.util.Locale.ROOT, "%.1f亿", value / 100_000_000.0)
-        chinese && value >= 10_000 -> String.format(java.util.Locale.ROOT, "%.1f万", value / 10_000.0)
-        !chinese && value >= 1_000_000_000 -> String.format(java.util.Locale.ROOT, "%.1fB", value / 1_000_000_000.0)
-        !chinese && value >= 1_000_000 -> String.format(java.util.Locale.ROOT, "%.1fM", value / 1_000_000.0)
-        !chinese && value >= 1_000 -> String.format(java.util.Locale.ROOT, "%.1fK", value / 1_000.0)
+        chinese && value >= 100_000_000 -> String.format(Locale.ROOT, "%.1f亿", value / 100_000_000.0)
+        chinese && value >= 10_000 -> String.format(Locale.ROOT, "%.1f万", value / 10_000.0)
+        !chinese && value >= 1_000_000_000 -> String.format(Locale.ROOT, "%.1fB", value / 1_000_000_000.0)
+        !chinese && value >= 1_000_000 -> String.format(Locale.ROOT, "%.1fM", value / 1_000_000.0)
+        !chinese && value >= 1_000 -> String.format(Locale.ROOT, "%.1fK", value / 1_000.0)
         else -> value.toString()
     }
 }

@@ -93,4 +93,19 @@ class AudioFocusPolicyTest {
         assertEquals(FocusAction.PAUSE, policy.onBecomingNoisy(true))
         assertEquals(FocusAction.NONE, policy.onFocusChange(FocusChange.GAIN, false))
     }
+
+    @Test
+    fun `user pause followed by user play resumes normal focus handling`() {
+        val policy = AudioFocusPolicy()
+        policy.onUserPlay()
+        policy.onUserPause()
+        assertEquals(FocusAction.NONE, policy.onFocusChange(FocusChange.LOSS_TRANSIENT, false))
+        assertEquals(false, policy.awaitingFocusGain)
+
+        policy.onUserPlay()
+        assertEquals(FocusAction.PAUSE, policy.onFocusChange(FocusChange.LOSS_TRANSIENT, true))
+        assertEquals(true, policy.awaitingFocusGain)
+        assertEquals(FocusAction.RESUME, policy.onFocusChange(FocusChange.GAIN, false))
+        assertEquals(false, policy.awaitingFocusGain)
+    }
 }

@@ -193,7 +193,7 @@ class PhoneSecurityVerificationActivity : ComponentActivity() {
                 error: android.net.http.SslError,
             ) {
                 handler.cancel()
-                showLoadError(view, error.url)
+                showLoadError(view, error.url.orEmpty())
             }
 
             override fun onRenderProcessGone(
@@ -217,19 +217,25 @@ class PhoneSecurityVerificationActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun handleNavigation(uri: Uri, isForMainFrame: Boolean): Boolean {
-        parsePhoneSecurityBridgeStatus(uri.toString())?.let { status ->
-            finishWithStatus(status)
-            return true
+    private fun handleNavigation(uri: Uri, isForMainFrame: Boolean): Boolean =
+        when (org.yaqmc.android.nativeui.resolvePhoneSecurityNavigation(uri.toString(), uri.scheme, isForMainFrame)) {
+            org.yaqmc.android.nativeui.PhoneSecurityNavigationAction.Verified -> {
+                finishWithStatus(PhoneSecurityBridgeStatus.Verified)
+                true
+            }
+            org.yaqmc.android.nativeui.PhoneSecurityNavigationAction.Rejected -> {
+                finishWithStatus(PhoneSecurityBridgeStatus.Rejected)
+                true
+            }
+            org.yaqmc.android.nativeui.PhoneSecurityNavigationAction.AllowMain -> {
+                retryUrl = uri.toString()
+                loadError?.visibility = View.GONE
+                webView?.visibility = View.VISIBLE
+                false
+            }
+            org.yaqmc.android.nativeui.PhoneSecurityNavigationAction.AllowSubframe -> false
+            org.yaqmc.android.nativeui.PhoneSecurityNavigationAction.Block -> true
         }
-        if (!uri.scheme.equals("https", ignoreCase = true)) {
-            return !(isForMainFrame || (uri.scheme ?: "").lowercase() in setOf("about", "blob", "data"))
-        }
-        retryUrl = uri.toString()
-        loadError?.visibility = View.GONE
-        webView?.visibility = View.VISIBLE
-        return false
-    }
 
     private fun cancel() {
         if (finished) return

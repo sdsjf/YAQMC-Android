@@ -13,6 +13,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -169,6 +171,23 @@ class OAuthActivity : ComponentActivity() {
                 error: android.webkit.WebResourceError,
             ) {
                 if (request.isForMainFrame) showLoadError(view, request.url.toString())
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: android.net.http.SslError,
+            ) {
+                handler.cancel()
+                showLoadError(view, error.url.orEmpty())
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                cancel()
+                return true
             }
         }
         val contentView = createContentView(browser)
