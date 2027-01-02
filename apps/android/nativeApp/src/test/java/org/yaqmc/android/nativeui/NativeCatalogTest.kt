@@ -229,11 +229,17 @@ class NativeCatalogTest {
     }
 
     @Test fun loginBusinessCodeSurvivesProjectionWithoutChangingAuthentication() {
-        val failed = AccountUi.parse(JSONObject("""{"state":"protocol-error","upstreamCode":20279}"""))
+        val failed = AccountUi.parse(JSONObject("""{"state":"protocol-error","upstreamCode":20279,"errorReason":"device-limit"}"""))
         assertEquals(20279, failed.upstreamCode)
+        assertEquals("device-limit", failed.errorReason)
         assertFalse(failed.authenticated)
         assertFalse(failed.loginPending)
-        assertNull(AccountUi.parse(JSONObject("""{"state":"protocol-error"}""")).upstreamCode)
-        assertNull(AccountUi.parse(JSONObject("""{"state":"protocol-error","upstreamCode":null}""")).upstreamCode)
+        val minimal = AccountUi.parse(JSONObject("""{"state":"protocol-error"}"""))
+        assertNull(minimal.upstreamCode)
+        assertEquals("", minimal.errorReason)
+        val nulled = AccountUi.parse(JSONObject("""{"state":"protocol-error","upstreamCode":null,"errorReason":null}"""))
+        assertNull(nulled.upstreamCode)
+        assertEquals("", nulled.errorReason)
+        assertNull(AccountUi.parse(JSONObject("""{"state":"protocol-error","upstreamCode":"bad"}""")).upstreamCode)
     }
 }

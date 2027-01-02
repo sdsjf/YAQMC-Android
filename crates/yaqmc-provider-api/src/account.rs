@@ -721,12 +721,30 @@ pub enum AccountState {
     NetworkError {
         #[serde(rename = "attemptId")]
         attempt_id: Option<String>,
+        #[serde(
+            rename = "errorReason",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        error_reason: Option<String>,
         profile: (),
         entitlement: (),
     },
     ProtocolError {
         #[serde(rename = "attemptId")]
         attempt_id: Option<String>,
+        #[serde(
+            rename = "upstreamCode",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        upstream_code: Option<i64>,
+        #[serde(
+            rename = "errorReason",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        error_reason: Option<String>,
         profile: (),
         entitlement: (),
     },
@@ -775,6 +793,10 @@ pub enum ProviderErrorCode {
     AuthorizationRejected,
     VerificationCodeInvalid,
     DeviceLimit,
+    AccountBanned,
+    AccountRestricted,
+    AccountBindingRequired,
+    LoginParamsInvalid,
     EntitlementUnavailable,
     EntitlementUnknown,
     ClientUnsupported,
@@ -803,6 +825,10 @@ impl ProviderErrorCode {
             Self::AuthorizationRejected => "authorization-rejected",
             Self::VerificationCodeInvalid => "verification-code-invalid",
             Self::DeviceLimit => "device-limit",
+            Self::AccountBanned => "account-banned",
+            Self::AccountRestricted => "account-restricted",
+            Self::AccountBindingRequired => "account-binding-required",
+            Self::LoginParamsInvalid => "login-params-invalid",
             Self::EntitlementUnavailable => "entitlement-unavailable",
             Self::EntitlementUnknown => "entitlement-unknown",
             Self::ClientUnsupported => "client-unsupported",
@@ -1045,5 +1071,102 @@ mod profile_compat_tests {
         );
         assert_eq!(value["friendRank"]["entries"][0]["rankNo"], json!(1));
         assert_eq!(value["friendRank"]["entries"][0]["powerName"], json!("S14"));
+    }
+
+    #[test]
+    fn account_error_states_serialize_optional_reason_and_upstream_code() {
+        let protocol_with_details = AccountState::ProtocolError {
+            attempt_id: Some("attempt-1".to_owned()),
+            upstream_code: Some(20279),
+            error_reason: Some("device-limit".to_owned()),
+            profile: (),
+            entitlement: (),
+        };
+        let value = serde_json::to_value(protocol_with_details).expect("protocol error serializes");
+        assert_eq!(value["state"], json!("protocol-error"));
+        assert_eq!(value["attemptId"], json!("attempt-1"));
+        assert_eq!(value["upstreamCode"], json!(20279));
+        assert_eq!(value["errorReason"], json!("device-limit"));
+
+        let protocol_minimal = AccountState::ProtocolError {
+            attempt_id: None,
+            upstream_code: None,
+            error_reason: None,
+            profile: (),
+            entitlement: (),
+        };
+        let minimal_value =
+            serde_json::to_value(protocol_minimal).expect("minimal protocol error serializes");
+        assert!(minimal_value.get("upstreamCode").is_none());
+        assert!(minimal_value.get("errorReason").is_none());
+
+        let legacy_protocol: AccountState = serde_json::from_value(json!({
+            "state": "protocol-error",
+            "attemptId": null,
+            "profile": null,
+            "entitlement": null
+        }))
+        .expect("legacy protocol error deserializes");
+        assert!(matches!(
+            legacy_protocol,
+            AccountState::ProtocolError {
+                upstream_code: None,
+                error_reason: None,
+                ..
+            }
+        ));
+
+        let network_with_reason = AccountState::NetworkError {
+            attempt_id: Some("attempt-2".to_owned()),
+            error_reason: Some("rate-limited".to_owned()),
+            profile: (),
+            entitlement: (),
+        };
+        let network_value =
+            serde_json::to_value(network_with_reason).expect("network error serializes");
+        assert_eq!(network_value["state"], json!("network-error"));
+        assert_eq!(network_value["errorReason"], json!("rate-limited"));
+
+        let network_minimal = AccountState::NetworkError {
+            attempt_id: None,
+            error_reason: None,
+            profile: (),
+            entitlement: (),
+        };
+        let network_minimal_value =
+            serde_json::to_value(network_minimal).expect("minimal network error serializes");
+        assert!(network_minimal_value.get("errorReason").is_none());
+
+        let legacy_network: AccountState = serde_json::from_value(json!({
+            "state": "network-error",
+            "attemptId": null,
+            "profile": null,
+            "entitlement": null
+        }))
+        .expect("legacy network error deserializes");
+        assert!(matches!(
+            legacy_network,
+            AccountState::NetworkError {
+                error_reason: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn login_provider_error_codes_use_expected_kebab_case_tokens() {
+        assert_eq!(ProviderErrorCode::AccountBanned.as_str(), "account-banned");
+        assert_eq!(
+            ProviderErrorCode::AccountRestricted.as_str(),
+            "account-restricted"
+        );
+        assert_eq!(
+            ProviderErrorCode::AccountBindingRequired.as_str(),
+            "account-binding-required"
+        );
+        assert_eq!(
+            ProviderErrorCode::LoginParamsInvalid.as_str(),
+            "login-params-invalid"
+        );
     }
 }

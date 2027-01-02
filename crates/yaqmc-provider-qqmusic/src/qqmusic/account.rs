@@ -303,12 +303,30 @@ pub enum AccountState {
     NetworkError {
         #[serde(rename = "attemptId")]
         attempt_id: Option<String>,
+        #[serde(
+            rename = "errorReason",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        error_reason: Option<String>,
         profile: (),
         entitlement: (),
     },
     ProtocolError {
         #[serde(rename = "attemptId")]
         attempt_id: Option<String>,
+        #[serde(
+            rename = "upstreamCode",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        upstream_code: Option<i64>,
+        #[serde(
+            rename = "errorReason",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        error_reason: Option<String>,
         profile: (),
         entitlement: (),
     },
@@ -4741,6 +4759,21 @@ mod tests {
             (
                 ProviderErrorCode::AuthorizationRejected,
                 "authorization-rejected",
+            ),
+            (
+                ProviderErrorCode::VerificationCodeInvalid,
+                "verification-code-invalid",
+            ),
+            (ProviderErrorCode::DeviceLimit, "device-limit"),
+            (ProviderErrorCode::AccountBanned, "account-banned"),
+            (ProviderErrorCode::AccountRestricted, "account-restricted"),
+            (
+                ProviderErrorCode::AccountBindingRequired,
+                "account-binding-required",
+            ),
+            (
+                ProviderErrorCode::LoginParamsInvalid,
+                "login-params-invalid",
             ),
             (
                 ProviderErrorCode::EntitlementUnavailable,

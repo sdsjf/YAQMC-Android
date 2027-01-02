@@ -240,6 +240,16 @@
     <string name="native_login_expired">Authorization expired. Please start again.</string>
     <string name="native_login_protocol">Sign-in failed. Please retry.</string>
     <string name="native_login_device_limit">QQ Music has reached its device limit. Sign out of another device in QQ Music, then try again.</string>
+    <string name="native_login_rate_limited">Too many sign-in attempts. Please try again later.</string>
+    <string name="native_login_timeout">Sign-in timed out. Check your connection and try again.</string>
+    <string name="native_login_account_banned">This QQ Music account is banned and cannot sign in.</string>
+    <string name="native_login_account_restricted">This QQ Music account is restricted. Check your account status or complete verification in QQ Music, then try again.</string>
+    <string name="native_login_account_binding">Account binding is incomplete or invalid. Check your account binding in QQ Music, then try again.</string>
+    <string name="native_login_params_invalid">Invalid sign-in parameters. Please start sign-in again.</string>
+    <string name="native_login_auth_expired">Sign-in authorization expired. Please start sign-in again.</string>
+    <string name="native_login_malformed_response">QQ Music returned an unexpected response. Please retry.</string>
+    <string name="native_login_schema_changed">QQ Music returned an incompatible sign-in response. Retry later or update the app.</string>
+    <string name="native_login_upstream_code">Sign-in failed (QQ Music error %1$d). Please retry.</string>
     <string name="native_open_official">Open QQ Music to authorize</string>
     <string name="native_refresh_qr">Refresh QR code</string>
     <string name="native_qr_expires">QR code expires: %1$s</string>

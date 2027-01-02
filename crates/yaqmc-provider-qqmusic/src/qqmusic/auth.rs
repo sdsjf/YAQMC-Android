@@ -219,7 +219,9 @@ impl MobileAuthWorker {
             };
             tracing::info!(
                 target: "qqmusic.auth", attempt_tag = %worker_tag, qr_tag = %worker_tag,
-                stage = "mqtt-worker-finished", error_code = result.as_ref().err().map(QQMusicError::code),
+                stage = "mqtt-worker-finished",
+                error_code = result.as_ref().err().map(QQMusicError::code),
+                business_code = result.as_ref().err().and_then(QQMusicError::upstream_login_code),
                 elapsed_ms = started.elapsed().as_millis() as u64, reconnect_count = 0,
                 credential_committed = false, "mobile login worker finished"
             );
@@ -3204,6 +3206,29 @@ fn capabilities_for(state: &AccountState) -> AccountCapabilities {
     }
 }
 
+fn protocol_error_state(
+    attempt_id: Option<String>,
+    upstream_code: Option<i64>,
+    error_reason: &str,
+) -> AccountState {
+    AccountState::ProtocolError {
+        attempt_id,
+        upstream_code,
+        error_reason: Some(error_reason.to_owned()),
+        profile: (),
+        entitlement: (),
+    }
+}
+
+fn network_error_state(attempt_id: Option<String>, error_reason: &str) -> AccountState {
+    AccountState::NetworkError {
+        attempt_id,
+        error_reason: Some(error_reason.to_owned()),
+        profile: (),
+        entitlement: (),
+    }
+}
+
 fn error_state(attempt_id: &str, error: &QQMusicError) -> AccountState {
     let attempt_id = Some(attempt_id.to_owned());
     match error {
@@ -3212,46 +3237,55 @@ fn error_state(attempt_id: &str, error: &QQMusicError) -> AccountState {
             profile: (),
             entitlement: (),
         },
-        QQMusicError::Offline | QQMusicError::Timeout | QQMusicError::RateLimited => {
-            AccountState::NetworkError {
-                attempt_id,
-                profile: (),
-                entitlement: (),
-            }
+        QQMusicError::Offline => network_error_state(attempt_id, "offline"),
+        QQMusicError::Timeout => network_error_state(attempt_id, "timeout"),
+        QQMusicError::RateLimited => network_error_state(attempt_id, "rate-limited"),
+        QQMusicError::AuthorizationRejected => AccountState::Rejected {
+            attempt_id,
+            profile: (),
+            entitlement: (),
+        },
+        QQMusicError::DeviceLimit => protocol_error_state(attempt_id, Some(20279), "device-limit"),
+        QQMusicError::VerificationCodeInvalid => {
+            protocol_error_state(attempt_id, Some(20271), "verification-code-invalid")
         }
-        QQMusicError::AuthorizationRejected | QQMusicError::DeviceLimit => AccountState::Rejected {
-            attempt_id,
-            profile: (),
-            entitlement: (),
-        },
-        _ => AccountState::ProtocolError {
-            attempt_id,
-            profile: (),
-            entitlement: (),
-        },
+        QQMusicError::UpstreamLoginFailed(code) => {
+            protocol_error_state(attempt_id, Some(*code), error.code())
+        }
+        QQMusicError::AuthenticationExpired => {
+            protocol_error_state(attempt_id, None, "authentication-expired")
+        }
+        QQMusicError::Storage => protocol_error_state(attempt_id, None, "storage-failure"),
+        QQMusicError::SchemaChanged => protocol_error_state(attempt_id, None, "schema-changed"),
+        QQMusicError::MalformedResponse => {
+            protocol_error_state(attempt_id, None, "malformed-response")
+        }
+        _ => protocol_error_state(attempt_id, None, "protocol-error"),
     }
 }
 
 fn restore_error_state(error: &QQMusicError) -> AccountState {
     match error {
-        QQMusicError::Offline | QQMusicError::Timeout | QQMusicError::RateLimited => {
-            AccountState::NetworkError {
-                attempt_id: None,
-                profile: (),
-                entitlement: (),
-            }
-        }
+        QQMusicError::Offline => network_error_state(None, "offline"),
+        QQMusicError::Timeout => network_error_state(None, "timeout"),
+        QQMusicError::RateLimited => network_error_state(None, "rate-limited"),
         QQMusicError::AuthenticationExpired | QQMusicError::AuthorizationRejected => {
             AccountState::ReauthenticationRequired {
                 profile: None,
                 entitlement: None,
             }
         }
-        _ => AccountState::ProtocolError {
-            attempt_id: None,
-            profile: (),
-            entitlement: (),
-        },
+        QQMusicError::DeviceLimit => protocol_error_state(None, Some(20279), "device-limit"),
+        QQMusicError::VerificationCodeInvalid => {
+            protocol_error_state(None, Some(20271), "verification-code-invalid")
+        }
+        QQMusicError::UpstreamLoginFailed(code) => {
+            protocol_error_state(None, Some(*code), error.code())
+        }
+        QQMusicError::Storage => protocol_error_state(None, None, "storage-failure"),
+        QQMusicError::SchemaChanged => protocol_error_state(None, None, "schema-changed"),
+        QQMusicError::MalformedResponse => protocol_error_state(None, None, "malformed-response"),
+        _ => protocol_error_state(None, None, "protocol-error"),
     }
 }
 
@@ -4375,27 +4409,94 @@ mod tests {
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::AuthenticationExpired),
-            AccountState::ProtocolError { .. }
+            AccountState::ProtocolError {
+                upstream_code: None,
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("authentication-expired")
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::AuthorizationRejected),
             AccountState::Rejected { .. }
         ));
         assert!(matches!(
+            error_state("synthetic-attempt", &QQMusicError::DeviceLimit),
+            AccountState::ProtocolError {
+                upstream_code: Some(20279),
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("device-limit")
+        ));
+        assert!(matches!(
+            error_state("synthetic-attempt", &QQMusicError::VerificationCodeInvalid),
+            AccountState::ProtocolError {
+                upstream_code: Some(20271),
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("verification-code-invalid")
+        ));
+        for (code, expected_reason) in [
+            (20450, "account-banned"),
+            (20277, "account-restricted"),
+            (20278, "account-restricted"),
+            (20272, "account-binding-required"),
+            (20274, "account-binding-required"),
+            (20261, "login-params-invalid"),
+            (20999, "provider-failure"),
+        ] {
+            assert!(matches!(
+                error_state("synthetic-attempt", &QQMusicError::UpstreamLoginFailed(code)),
+                AccountState::ProtocolError {
+                    upstream_code: Some(actual_code),
+                    ref error_reason,
+                    ..
+                } if actual_code == code && error_reason.as_deref() == Some(expected_reason)
+            ));
+        }
+        assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::Storage),
-            AccountState::ProtocolError { .. }
+            AccountState::ProtocolError {
+                upstream_code: None,
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("storage-failure")
+        ));
+        assert!(matches!(
+            error_state("synthetic-attempt", &QQMusicError::SchemaChanged),
+            AccountState::ProtocolError {
+                upstream_code: None,
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("schema-changed")
+        ));
+        assert!(matches!(
+            error_state("synthetic-attempt", &QQMusicError::MalformedResponse),
+            AccountState::ProtocolError {
+                upstream_code: None,
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("malformed-response")
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::Offline),
-            AccountState::NetworkError { .. }
+            AccountState::NetworkError {
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("offline")
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::Timeout),
-            AccountState::NetworkError { .. }
+            AccountState::NetworkError {
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("timeout")
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::RateLimited),
-            AccountState::NetworkError { .. }
+            AccountState::NetworkError {
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("rate-limited")
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::Cancelled),
@@ -4403,7 +4504,11 @@ mod tests {
         ));
         assert!(matches!(
             error_state("synthetic-attempt", &QQMusicError::Protocol),
-            AccountState::ProtocolError { .. }
+            AccountState::ProtocolError {
+                upstream_code: None,
+                ref error_reason,
+                ..
+            } if error_reason.as_deref() == Some("protocol-error")
         ));
     }
 

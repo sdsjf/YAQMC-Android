@@ -1075,6 +1075,7 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         val scope = route.value.providerId to route.value.profileId
         _accountBusy.value = true
         _phoneLogin.update { it.copy(sending = true, verifying = false, error = null, notice = null, securityUrl = "") }
+        var refreshedOnError = false
         viewModelScope.launch {
             try {
                 val result = core.objectResult("provider_auth_phone_send",
@@ -1107,12 +1108,21 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 }
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
-                _phoneLogin.update { it.copy(attemptId = "", expiresAtMs = null, error = phoneLoginErrorText(error)) }
+                var mapped = phoneLoginErrorText(error)
+                if (mapped.resource == R.string.native_login_protocol) {
+                    refreshedOnError = true
+                    runCatching { refreshAccount() }
+                    val snapshot = _account.value
+                    if (snapshot.state == "protocol-error" && (snapshot.upstreamCode != null || snapshot.errorReason.isNotBlank())) {
+                        mapped = accountStatusText(snapshot)
+                    }
+                }
+                _phoneLogin.update { it.copy(attemptId = "", expiresAtMs = null, error = mapped) }
             } finally {
                 _accountBusy.value = false
                 _phoneLogin.update { it.copy(sending = false) }
             }
-            runCatching { refreshAccount() }
+            if (!refreshedOnError) runCatching { refreshAccount() }
         }
     }
 
@@ -1135,9 +1145,19 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 val keep = phoneAttemptKeepsRetries(error)
+                var mapped = phoneLoginErrorText(error)
+                if (!keep) {
+                    runCatching { refreshAccount() }
+                    val snapshot = _account.value
+                    if (mapped.resource == R.string.native_login_protocol &&
+                        snapshot.state == "protocol-error" &&
+                        (snapshot.upstreamCode != null || snapshot.errorReason.isNotBlank())
+                    ) {
+                        mapped = accountStatusText(snapshot)
+                    }
+                }
                 _phoneLogin.update { it.copy(verifying = false, attemptId = if (keep) it.attemptId else "",
-                    expiresAtMs = if (keep) it.expiresAtMs else null, error = phoneLoginErrorText(error)) }
-                if (!keep) runCatching { refreshAccount() }
+                    expiresAtMs = if (keep) it.expiresAtMs else null, error = mapped) }
             } finally {
                 _accountBusy.value = false
                 _phoneLogin.update { it.copy(verifying = false) }
@@ -1158,36 +1178,43 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
                 error = it.error ?: when (account.state) {
                     "expired" -> NativeText(R.string.native_phone_attempt_expired)
                     "cancelled" -> NativeText(R.string.native_login_cancelled)
-                    "protocol-error" -> if (account.upstreamCode == 20279) NativeText(R.string.native_login_device_limit) else null
+                    "rejected", "network-error", "protocol-error", "secure-store-unavailable" -> accountStatusText(account)
                     else -> null
                 })
         }
     }
 
     fun startLogin(method: String, oauth: (JSONObject) -> Unit, mobile: (String) -> Unit) = accountAction {
-        val scope = route.value.providerId to route.value.profileId
-        when {
-            MobileLoginPolicy.shouldUseQrLogin(scope.first, method) -> {
-                val snapshot = core.objectResult("provider_auth_start",
-                    provider(scope.first, scope.second).put("mobile", false), host = true)
-                MobileLoginOwner.adopt(snapshot, scope.first)
-                refreshAccount()
+        try {
+            val scope = route.value.providerId to route.value.profileId
+            when {
+                MobileLoginPolicy.shouldUseQrLogin(scope.first, method) -> {
+                    val snapshot = core.objectResult("provider_auth_start",
+                        provider(scope.first, scope.second).put("mobile", false), host = true)
+                    MobileLoginOwner.adopt(snapshot, scope.first)
+                    refreshAccount()
+                }
+                MobileLoginPolicy.shouldUseQqMusicApp(scope.first, method) -> {
+                    var snapshot = core.objectResult("provider_account_snapshot", provider(scope.first, scope.second))
+                    if (snapshot.text("state") !in MobileLoginLeaseRegistryStates) snapshot = core.objectResult("provider_auth_start", provider(scope.first, scope.second).put("mobile", true), host = true)
+                    MobileLoginOwner.adopt(snapshot, scope.first)
+                    MobileLoginPolicy.validateLaunchUrl(snapshot.text("launchUrl"))?.let { mobile(it.authorizationUrl) }
+                    refreshAccount()
+                }
+                else -> {
+                    val prepared = core.objectResult("provider_auth_oauth_prepare", provider(scope.first, scope.second).put("methodId", method), host = true)
+                    oauthAttempt = prepared.text("attemptId").takeIf(String::isNotBlank)
+                    oauthScope = scope
+                    if (oauthAttempt == null) throw CoreFailure("native.login.invalid", "")
+                    refreshAccount()
+                    try { oauth(prepared) } catch (error: Exception) { finishOAuth(null); throw error }
+                }
             }
-            MobileLoginPolicy.shouldUseQqMusicApp(scope.first, method) -> {
-                var snapshot = core.objectResult("provider_account_snapshot", provider(scope.first, scope.second))
-                if (snapshot.text("state") !in MobileLoginLeaseRegistryStates) snapshot = core.objectResult("provider_auth_start", provider(scope.first, scope.second).put("mobile", true), host = true)
-                MobileLoginOwner.adopt(snapshot, scope.first)
-                MobileLoginPolicy.validateLaunchUrl(snapshot.text("launchUrl"))?.let { mobile(it.authorizationUrl) }
-                refreshAccount()
-            }
-            else -> {
-                val prepared = core.objectResult("provider_auth_oauth_prepare", provider(scope.first, scope.second).put("methodId", method), host = true)
-                oauthAttempt = prepared.text("attemptId").takeIf(String::isNotBlank)
-                oauthScope = scope
-                if (oauthAttempt == null) throw CoreFailure("native.login.invalid", "")
-                refreshAccount()
-                try { oauth(prepared) } catch (error: Exception) { finishOAuth(null); throw error }
-            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            runCatching { refreshAccount() }
+            _message.value = loginCommandErrorText(error, _account.value)
         }
     }
 
@@ -1196,13 +1223,20 @@ internal class NativeViewModel(application: Application, val core: NativeCoreApi
         oauthAttempt = null
         val scope = oauthScope ?: (route.value.providerId to route.value.profileId)
         oauthScope = null
-        val params = provider(scope.first, scope.second).put("attemptId", attempt)
-        if (cookies != null) params.put("browserSessionCookies", JSONArray(cookies))
-        if (callback == null) core.invoke("provider_auth_oauth_cancel", params, host = true)
-        else core.invoke("provider_auth_oauth_complete", params.put("callbackUrl", callback), host = true)
-        refreshAccount()
-        pageCache.clear()
-        load(refresh = true)
+        try {
+            val params = provider(scope.first, scope.second).put("attemptId", attempt)
+            if (cookies != null) params.put("browserSessionCookies", JSONArray(cookies))
+            if (callback == null) core.invoke("provider_auth_oauth_cancel", params, host = true)
+            else core.invoke("provider_auth_oauth_complete", params.put("callbackUrl", callback), host = true)
+            refreshAccount()
+            pageCache.clear()
+            load(refresh = true)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            runCatching { refreshAccount() }
+            _message.value = loginCommandErrorText(error, _account.value)
+        }
     }
 
     fun cancelLogin() = accountAction {

@@ -43,8 +43,8 @@ impl From<local::AccountState> for api::AccountState {
             Cancelled { attempt_id, profile, entitlement },
             Expired { attempt_id, profile, entitlement },
             Rejected { attempt_id, profile, entitlement },
-            NetworkError { attempt_id, profile, entitlement },
-            ProtocolError { attempt_id, profile, entitlement },
+            NetworkError { attempt_id, error_reason, profile, entitlement },
+            ProtocolError { attempt_id, upstream_code, error_reason, profile, entitlement },
         }
     }
 }

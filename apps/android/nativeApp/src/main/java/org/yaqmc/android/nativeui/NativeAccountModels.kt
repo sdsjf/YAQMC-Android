@@ -11,6 +11,7 @@ internal data class AccountUi(
     val identity: String = "", val entitlement: JSONObject? = null, val revision: Long = 0,
     val capabilities: JSONObject = JSONObject(), val expiresAt: Long? = null,
     val upstreamCode: Int? = null,
+    val errorReason: String = "",
     val providerId: String = "qqmusic", val profileId: String = "default",
 ) {
     private val entitlementKey: String = entitlement?.toString().orEmpty()
@@ -41,6 +42,7 @@ internal data class AccountUi(
             capabilitiesKey == other.capabilitiesKey &&
             expiresAt == other.expiresAt &&
             upstreamCode == other.upstreamCode &&
+            errorReason == other.errorReason &&
             providerId == other.providerId &&
             profileId == other.profileId
     }
@@ -58,6 +60,7 @@ internal data class AccountUi(
         result = 31 * result + capabilitiesKey.hashCode()
         result = 31 * result + (expiresAt?.hashCode() ?: 0)
         result = 31 * result + (upstreamCode ?: 0)
+        result = 31 * result + errorReason.hashCode()
         result = 31 * result + providerId.hashCode()
         result = 31 * result + profileId.hashCode()
         return result
@@ -67,13 +70,87 @@ internal data class AccountUi(
         fun parse(value: JSONObject): AccountUi {
             val profile = value.optJSONObject("profile")
             val capabilities = value.optJSONObject("capabilities") ?: JSONObject()
+            val upstreamCode = if (value.isNull("upstreamCode")) null else (value.opt("upstreamCode") as? Number)?.toInt()
             return AccountUi(value.text("state", "guest"), profile?.text("nickname").orEmpty(), profile?.text("avatarUrl").orEmpty(),
                 value.text("qrImageDataUri"), value.text("attemptId"), capabilities.optBoolean("favoriteWrite"),
                 profile?.text("maskedIdentity").orEmpty(), value.optJSONObject("entitlement"), value.optLong("revision"), capabilities,
                 if (value.isNull("expiresAtMs")) null else value.optLong("expiresAtMs"),
-                if (value.isNull("upstreamCode")) null else value.optInt("upstreamCode"), value.text("providerId", "qqmusic"), value.text("profileId", "default"))
+                upstreamCode, value.text("errorReason"), value.text("providerId", "qqmusic"), value.text("profileId", "default"))
         }
     }
+}
+
+private val TerminalLoginErrorStates = setOf(
+    "protocol-error",
+    "network-error",
+    "rejected",
+    "expired",
+    "cancelled",
+    "secure-store-unavailable",
+)
+
+internal fun accountStatusText(account: AccountUi): NativeText =
+    accountStatusText(account.state, account.upstreamCode, account.errorReason)
+
+internal fun accountStatusText(
+    state: String,
+    upstreamCode: Int? = null,
+    errorReason: String = "",
+): NativeText = when (state) {
+    "authenticated" -> NativeText(R.string.native_authenticated)
+    "restoring-session" -> NativeText(R.string.native_restoring)
+    "starting-login" -> NativeText(R.string.native_starting_login)
+    "waiting-for-scan" -> NativeText(R.string.native_waiting_scan)
+    "waiting-for-confirmation" -> NativeText(R.string.native_waiting_confirmation)
+    "guest" -> NativeText(R.string.native_guest_mode)
+    "session-expired", "reauthentication-required" -> NativeText(R.string.native_session_expired)
+    "expired" -> NativeText(R.string.native_login_expired)
+    "cancelled" -> NativeText(R.string.native_login_cancelled)
+    "rejected" -> NativeText(R.string.native_login_rejected)
+    "protocol-error" -> protocolErrorText(upstreamCode, errorReason)
+    "network-error" -> when (errorReason) {
+        "rate-limited" -> NativeText(R.string.native_login_rate_limited)
+        "timeout" -> NativeText(R.string.native_login_timeout)
+        else -> NativeText(R.string.native_login_network)
+    }
+    "secure-store-unavailable" -> NativeText(R.string.native_secure_store)
+    else -> NativeText(R.string.native_sign_in_again)
+}
+
+private fun protocolErrorText(upstreamCode: Int?, errorReason: String): NativeText {
+    val byCode = when (upstreamCode) {
+        20279 -> R.string.native_login_device_limit
+        104604 -> R.string.native_login_rate_limited
+        20450 -> R.string.native_login_account_banned
+        20277, 20278 -> R.string.native_login_account_restricted
+        20272, 20274 -> R.string.native_login_account_binding
+        20261 -> R.string.native_login_params_invalid
+        20271 -> R.string.native_phone_code_invalid
+        1000, 104400, 104401 -> R.string.native_login_auth_expired
+        else -> null
+    }
+    if (byCode != null) return NativeText(byCode)
+
+    val byReason = when (errorReason) {
+        "device-limit" -> R.string.native_login_device_limit
+        "rate-limited" -> R.string.native_login_rate_limited
+        "account-banned" -> R.string.native_login_account_banned
+        "account-restricted" -> R.string.native_login_account_restricted
+        "account-binding-required" -> R.string.native_login_account_binding
+        "login-params-invalid" -> R.string.native_login_params_invalid
+        "verification-code-invalid" -> R.string.native_phone_code_invalid
+        "authentication-expired" -> R.string.native_login_auth_expired
+        "storage-failure" -> R.string.native_secure_store
+        "schema-changed" -> R.string.native_login_schema_changed
+        "malformed-response" -> R.string.native_login_malformed_response
+        else -> null
+    }
+    if (byReason != null) return NativeText(byReason)
+
+    if (upstreamCode != null && upstreamCode != 0 && upstreamCode != -1) {
+        return NativeText(R.string.native_login_upstream_code, upstreamCode)
+    }
+    return NativeText(R.string.native_login_protocol)
 }
 
 @Immutable
@@ -112,6 +189,13 @@ internal fun phoneLoginErrorText(error: Exception): NativeText {
         "verification-code-invalid" -> NativeText(R.string.native_phone_code_invalid)
         "device-limit" -> NativeText(R.string.native_login_device_limit)
         "rate-limited" -> NativeText(R.string.native_phone_rate_limited)
+        "account-banned" -> NativeText(R.string.native_login_account_banned)
+        "account-restricted" -> NativeText(R.string.native_login_account_restricted)
+        "account-binding-required" -> NativeText(R.string.native_login_account_binding)
+        "login-params-invalid" -> NativeText(R.string.native_login_params_invalid)
+        "storage-failure" -> NativeText(R.string.native_secure_store)
+        "schema-changed" -> NativeText(R.string.native_login_schema_changed)
+        "malformed-response" -> NativeText(R.string.native_login_malformed_response)
         "invalid-request" -> NativeText(R.string.native_phone_invalid)
         "timeout", "core.timeout" -> NativeText(R.string.native_timeout)
         "offline", "unavailable", "network-error", "core.unavailable" -> NativeText(R.string.native_login_network)
@@ -120,6 +204,35 @@ internal fun phoneLoginErrorText(error: Exception): NativeText {
         "authentication-expired" -> NativeText(R.string.native_session_expired)
         else -> NativeText(R.string.native_login_protocol)
     }
+}
+
+internal fun loginCommandErrorText(error: Exception, account: AccountUi? = null): NativeText {
+    val failure = error as? CoreFailure
+    val code = failure?.detailCode ?: failure?.code
+    val direct = when (code) {
+        "device-limit" -> NativeText(R.string.native_login_device_limit)
+        "rate-limited" -> NativeText(R.string.native_login_rate_limited)
+        "account-banned" -> NativeText(R.string.native_login_account_banned)
+        "account-restricted" -> NativeText(R.string.native_login_account_restricted)
+        "account-binding-required" -> NativeText(R.string.native_login_account_binding)
+        "login-params-invalid" -> NativeText(R.string.native_login_params_invalid)
+        "storage-failure" -> NativeText(R.string.native_secure_store)
+        "schema-changed" -> NativeText(R.string.native_login_schema_changed)
+        "malformed-response" -> NativeText(R.string.native_login_malformed_response)
+        "timeout", "core.timeout" -> NativeText(R.string.native_login_timeout)
+        "offline", "unavailable", "core.unavailable" -> NativeText(R.string.native_login_network)
+        "authorization-rejected" -> NativeText(R.string.native_login_rejected)
+        "cancelled" -> NativeText(R.string.native_login_cancelled)
+        "authentication-expired" -> NativeText(R.string.native_login_auth_expired)
+        "native.login.invalid" -> NativeText(R.string.native_login_invalid)
+        "native.login.config" -> NativeText(R.string.native_login_config_invalid)
+        else -> null
+    }
+    if (direct != null) return direct
+    if (account != null && account.state in TerminalLoginErrorStates) {
+        return accountStatusText(account)
+    }
+    return NativeText(R.string.native_login_protocol)
 }
 
 /** A rejected code, a transient network failure and throttling all keep the active attempt usable. */

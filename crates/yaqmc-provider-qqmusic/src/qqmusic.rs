@@ -255,6 +255,8 @@ pub enum QQMusicError {
     VerificationCodeInvalid,
     #[error("QQ Music has reached the login device limit")]
     DeviceLimit,
+    #[error("QQ Music login failed with upstream code {0}")]
+    UpstreamLoginFailed(i64),
     #[error("the QQ Music protocol response was invalid")]
     Protocol,
     #[error("the requested QQ Music playlist is not accessible to this account")]
@@ -294,6 +296,11 @@ impl QQMusicError {
             Self::AuthorizationRejected => ProviderErrorCode::AuthorizationRejected,
             Self::VerificationCodeInvalid => ProviderErrorCode::VerificationCodeInvalid,
             Self::DeviceLimit => ProviderErrorCode::DeviceLimit,
+            Self::UpstreamLoginFailed(20261) => ProviderErrorCode::LoginParamsInvalid,
+            Self::UpstreamLoginFailed(20272 | 20274) => ProviderErrorCode::AccountBindingRequired,
+            Self::UpstreamLoginFailed(20277 | 20278) => ProviderErrorCode::AccountRestricted,
+            Self::UpstreamLoginFailed(20450) => ProviderErrorCode::AccountBanned,
+            Self::UpstreamLoginFailed(_) => ProviderErrorCode::ProviderFailure,
             Self::OutcomeUnknown => ProviderErrorCode::ProviderFailure,
             Self::Cancelled => ProviderErrorCode::Cancelled,
             Self::MutationInProgress => ProviderErrorCode::MutationInProgress,
@@ -306,6 +313,15 @@ impl QQMusicError {
 
     pub fn code(&self) -> &'static str {
         self.error_code().as_str()
+    }
+
+    pub fn upstream_login_code(&self) -> Option<i64> {
+        match self {
+            Self::DeviceLimit => Some(20279),
+            Self::VerificationCodeInvalid => Some(20271),
+            Self::UpstreamLoginFailed(code) => Some(*code),
+            _ => None,
+        }
     }
 
     pub fn retryable(&self) -> bool {
@@ -2451,7 +2467,8 @@ fn map_provider_source_error(error: QQMusicError) -> PlaybackSourceError {
         QQMusicError::AuthenticationExpired
         | QQMusicError::AuthorizationRejected
         | QQMusicError::VerificationCodeInvalid
-        | QQMusicError::DeviceLimit => PlaybackSourceError::AuthenticationExpired,
+        | QQMusicError::DeviceLimit
+        | QQMusicError::UpstreamLoginFailed(_) => PlaybackSourceError::AuthenticationExpired,
         QQMusicError::EntitlementUnavailable => PlaybackSourceError::EntitlementInsufficient,
         QQMusicError::EntitlementUnknown => PlaybackSourceError::EntitlementUnknown,
         QQMusicError::ClientUnsupported => PlaybackSourceError::DecoderUnsupported,

@@ -46,7 +46,106 @@ class NativeAccountModelsTest {
 
         assertEquals(R.string.native_phone_invalid,
             phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "invalid-request")).resource)
+        assertEquals(R.string.native_login_account_banned,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "account-banned")).resource)
+        assertEquals(R.string.native_login_account_restricted,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "account-restricted")).resource)
+        assertEquals(R.string.native_login_account_binding,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "account-binding-required")).resource)
+        assertEquals(R.string.native_login_params_invalid,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "login-params-invalid")).resource)
+        assertEquals(R.string.native_secure_store,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "storage-failure")).resource)
+        assertEquals(R.string.native_login_schema_changed,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "schema-changed")).resource)
+        assertEquals(R.string.native_login_malformed_response,
+            phoneLoginErrorText(CoreFailure("core.command_error", "", detailCode = "malformed-response")).resource)
         assertEquals(R.string.native_login_protocol, phoneLoginErrorText(IllegalStateException("unexpected")).resource)
+    }
+
+    @Test fun accountStatusTextSurfacesSpecificUpstreamCodesAndReasons() {
+        assertEquals(R.string.native_login_device_limit, accountStatusText("protocol-error", 20279).resource)
+        assertEquals(R.string.native_login_rate_limited, accountStatusText("protocol-error", 104604).resource)
+        assertEquals(R.string.native_login_account_banned, accountStatusText("protocol-error", 20450).resource)
+        assertEquals(R.string.native_login_account_restricted, accountStatusText("protocol-error", 20277).resource)
+        assertEquals(R.string.native_login_account_restricted, accountStatusText("protocol-error", 20278).resource)
+        assertEquals(R.string.native_login_account_binding, accountStatusText("protocol-error", 20272).resource)
+        assertEquals(R.string.native_login_account_binding, accountStatusText("protocol-error", 20274).resource)
+        assertEquals(R.string.native_login_params_invalid, accountStatusText("protocol-error", 20261).resource)
+        assertEquals(R.string.native_phone_code_invalid, accountStatusText("protocol-error", 20271).resource)
+        assertEquals(R.string.native_login_auth_expired, accountStatusText("protocol-error", 1000).resource)
+        assertEquals(R.string.native_login_auth_expired, accountStatusText("protocol-error", 104400).resource)
+        assertEquals(R.string.native_login_auth_expired, accountStatusText("protocol-error", 104401).resource)
+
+        assertEquals(R.string.native_login_device_limit, accountStatusText("protocol-error", null, "device-limit").resource)
+        assertEquals(R.string.native_login_rate_limited, accountStatusText("protocol-error", null, "rate-limited").resource)
+        assertEquals(R.string.native_login_account_banned, accountStatusText("protocol-error", null, "account-banned").resource)
+        assertEquals(R.string.native_login_account_restricted, accountStatusText("protocol-error", null, "account-restricted").resource)
+        assertEquals(R.string.native_login_account_binding, accountStatusText("protocol-error", null, "account-binding-required").resource)
+        assertEquals(R.string.native_login_params_invalid, accountStatusText("protocol-error", null, "login-params-invalid").resource)
+        assertEquals(R.string.native_phone_code_invalid, accountStatusText("protocol-error", null, "verification-code-invalid").resource)
+        assertEquals(R.string.native_login_auth_expired, accountStatusText("protocol-error", null, "authentication-expired").resource)
+        assertEquals(R.string.native_secure_store, accountStatusText("protocol-error", null, "storage-failure").resource)
+        assertEquals(R.string.native_login_schema_changed, accountStatusText("protocol-error", null, "schema-changed").resource)
+        assertEquals(R.string.native_login_malformed_response, accountStatusText("protocol-error", null, "malformed-response").resource)
+
+        val unknownCode = accountStatusText("protocol-error", 20999, "provider-failure")
+        assertEquals(R.string.native_login_upstream_code, unknownCode.resource)
+        assertEquals(listOf(20999), unknownCode.arguments)
+
+        assertEquals(R.string.native_login_protocol, accountStatusText("protocol-error", -1).resource)
+        assertEquals(R.string.native_login_protocol, accountStatusText("protocol-error", 0).resource)
+        assertEquals(R.string.native_login_protocol, accountStatusText("protocol-error", null, "").resource)
+
+        assertEquals(R.string.native_login_rate_limited, accountStatusText("network-error", errorReason = "rate-limited").resource)
+        assertEquals(R.string.native_login_timeout, accountStatusText("network-error", errorReason = "timeout").resource)
+        assertEquals(R.string.native_login_network, accountStatusText("network-error", errorReason = "offline").resource)
+        assertEquals(R.string.native_login_network, accountStatusText("network-error").resource)
+    }
+
+    @Test fun loginCommandErrorTextMapsDirectCodesAndFallsBackToAccountSnapshot() {
+        assertEquals(R.string.native_login_device_limit,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "device-limit")).resource)
+        assertEquals(R.string.native_login_rate_limited,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "rate-limited")).resource)
+        assertEquals(R.string.native_login_account_banned,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "account-banned")).resource)
+        assertEquals(R.string.native_login_account_restricted,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "account-restricted")).resource)
+        assertEquals(R.string.native_login_account_binding,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "account-binding-required")).resource)
+        assertEquals(R.string.native_login_params_invalid,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "login-params-invalid")).resource)
+        assertEquals(R.string.native_secure_store,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "storage-failure")).resource)
+        assertEquals(R.string.native_login_schema_changed,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "schema-changed")).resource)
+        assertEquals(R.string.native_login_malformed_response,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "malformed-response")).resource)
+        assertEquals(R.string.native_login_timeout,
+            loginCommandErrorText(CoreFailure("core.timeout", "")).resource)
+        assertEquals(R.string.native_login_network,
+            loginCommandErrorText(CoreFailure("core.unavailable", "")).resource)
+        assertEquals(R.string.native_login_rejected,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "authorization-rejected")).resource)
+        assertEquals(R.string.native_login_cancelled,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "cancelled")).resource)
+        assertEquals(R.string.native_login_auth_expired,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "authentication-expired")).resource)
+        assertEquals(R.string.native_login_invalid,
+            loginCommandErrorText(CoreFailure("native.login.invalid", "")).resource)
+        assertEquals(R.string.native_login_config_invalid,
+            loginCommandErrorText(CoreFailure("native.login.config", "")).resource)
+
+        val snapshot = AccountUi(state = "protocol-error", upstreamCode = 20999, errorReason = "provider-failure")
+        val fallback = loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "provider-failure"), snapshot)
+        assertEquals(R.string.native_login_upstream_code, fallback.resource)
+        assertEquals(listOf(20999), fallback.arguments)
+
+        assertEquals(
+            R.string.native_login_protocol,
+            loginCommandErrorText(CoreFailure("core.command_error", "", detailCode = "provider-failure"), AccountUi(state = "guest")).resource,
+        )
     }
 
     @Test fun phoneSecurityUrlOnlyAllowsBoundedHttpsTargets() {

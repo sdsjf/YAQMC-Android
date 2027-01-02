@@ -6,20 +6,7 @@ use qqmusic_api::{NetworkErrorKind, QmError, QrLoginReason};
 use crate::qqmusic::QQMusicError;
 
 pub(crate) fn map_phone_login_error(error: QmError) -> QQMusicError {
-    match error {
-        QmError::Login { code: 20271, .. } => QQMusicError::VerificationCodeInvalid,
-        QmError::Login { code: 20279, .. } => QQMusicError::DeviceLimit,
-        QmError::Login { code: 104604, .. } => QQMusicError::RateLimited,
-        QmError::Login {
-            code: 20272 | 20277 | 20278 | 20450,
-            ..
-        } => QQMusicError::AuthorizationRejected,
-        QmError::Login {
-            code: 20261 | 20274,
-            ..
-        } => QQMusicError::InvalidRequest,
-        other => map_qmapi_error(other),
-    }
+    map_qmapi_error(error)
 }
 
 pub(crate) fn map_qmapi_error(error: QmError) -> QQMusicError {
@@ -52,8 +39,15 @@ pub(crate) fn map_qmapi_error(error: QmError) -> QQMusicError {
             reason: QrLoginReason::Timeout,
         } => QQMusicError::Timeout,
         QmError::QrLogin { .. } => QQMusicError::Protocol,
-        // Generic Login is used for server-side business failures and must
-        // never be rendered as an authorization refusal.
+        QmError::Login { code: 20271, .. } => QQMusicError::VerificationCodeInvalid,
+        QmError::Login { code: 20279, .. } => QQMusicError::DeviceLimit,
+        QmError::Login { code: 104604, .. } => QQMusicError::RateLimited,
+        // Preserve real server-side login business codes (e.g. 20261, 20272, 20274,
+        // 20277, 20278, 20450, or unknown upstream codes) without collapsing them
+        // into an authorization refusal or generic protocol error.
+        QmError::Login { code, .. } if code != 0 && code != -1 => {
+            QQMusicError::UpstreamLoginFailed(code)
+        }
         QmError::Login { .. } => QQMusicError::Protocol,
         QmError::GlobalApi { .. } | QmError::CgiApi { .. } => QQMusicError::SchemaChanged,
         QmError::SignatureRequired | QmError::Protocol { .. } => QQMusicError::Protocol,
@@ -93,22 +87,13 @@ mod tests {
             }),
             QQMusicError::RateLimited
         ));
-        for code in [20272, 20277, 20278, 20450] {
+        for code in [20261, 20272, 20274, 20277, 20278, 20450, 20999] {
             assert!(matches!(
                 map_phone_login_error(QmError::Login {
-                    message: "restricted".into(),
+                    message: "upstream failure".into(),
                     code,
                 }),
-                QQMusicError::AuthorizationRejected
-            ));
-        }
-        for code in [20261, 20274] {
-            assert!(matches!(
-                map_phone_login_error(QmError::Login {
-                    message: "invalid request".into(),
-                    code,
-                }),
-                QQMusicError::InvalidRequest
+                QQMusicError::UpstreamLoginFailed(actual) if actual == code
             ));
         }
     }
@@ -166,6 +151,36 @@ mod tests {
             }),
             QQMusicError::Protocol
         ));
+        assert!(matches!(
+            map_qmapi_error(QmError::Login {
+                message: "device limit".into(),
+                code: 20279,
+            }),
+            QQMusicError::DeviceLimit
+        ));
+        assert!(matches!(
+            map_qmapi_error(QmError::Login {
+                message: "rate limited".into(),
+                code: 104604,
+            }),
+            QQMusicError::RateLimited
+        ));
+        assert!(matches!(
+            map_qmapi_error(QmError::Login {
+                message: "invalid code".into(),
+                code: 20271,
+            }),
+            QQMusicError::VerificationCodeInvalid
+        ));
+        for code in [20261, 20272, 20274, 20277, 20278, 20450, 20999] {
+            assert!(matches!(
+                map_qmapi_error(QmError::Login {
+                    message: "upstream failure".into(),
+                    code,
+                }),
+                QQMusicError::UpstreamLoginFailed(actual) if actual == code
+            ));
+        }
         assert!(matches!(
             map_qmapi_error(QmError::Http {
                 status: 401,

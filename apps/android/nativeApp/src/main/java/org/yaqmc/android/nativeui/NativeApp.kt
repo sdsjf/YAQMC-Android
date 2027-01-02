@@ -494,7 +494,7 @@ private fun Account(model: NativeViewModel, login: (String) -> Unit) {
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(account.nickname.ifBlank { stringResource(R.string.native_guest) }, style = MaterialTheme.typography.titleLarge)
-                            Text(accountLabel(account.state, account.upstreamCode), style = MaterialTheme.typography.bodyMedium)
+                            Text(accountLabel(account.state, account.upstreamCode, account.errorReason), style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }
@@ -561,11 +561,5 @@ internal fun Confirm(title: String, close: () -> Unit, confirm: () -> Unit) {
 }
 
 @Composable
-internal fun accountLabel(state: String, upstreamCode: Int? = null) = when (state) {
-    "authenticated" -> stringResource(R.string.native_authenticated); "restoring-session" -> stringResource(R.string.native_restoring); "starting-login" -> stringResource(R.string.native_starting_login)
-    "waiting-for-scan" -> stringResource(R.string.native_waiting_scan); "waiting-for-confirmation" -> stringResource(R.string.native_waiting_confirmation); "guest" -> stringResource(R.string.native_guest_mode)
-    "session-expired", "reauthentication-required" -> stringResource(R.string.native_session_expired)
-    "expired" -> stringResource(R.string.native_login_expired); "cancelled" -> stringResource(R.string.native_login_cancelled)
-    "rejected" -> stringResource(R.string.native_login_rejected); "protocol-error" -> stringResource(if (upstreamCode == 20279) R.string.native_login_device_limit else R.string.native_login_protocol)
-    "network-error" -> stringResource(R.string.native_login_network); "secure-store-unavailable" -> stringResource(R.string.native_secure_store); else -> stringResource(R.string.native_sign_in_again)
-}
+internal fun accountLabel(state: String, upstreamCode: Int? = null, errorReason: String = "") =
+    accountStatusText(state, upstreamCode, errorReason).resolve()

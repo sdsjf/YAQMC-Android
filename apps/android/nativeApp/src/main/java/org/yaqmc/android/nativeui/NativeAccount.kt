@@ -219,7 +219,7 @@ internal fun AccountLibraryNotice(account: AccountUi, model: NativeViewModel) {
             Text(when (account.state) {
                 "guest" -> stringResource(R.string.native_library_login)
                 "session-expired", "reauthentication-required" -> stringResource(R.string.native_library_reauth)
-                else -> accountLabel(account.state, account.upstreamCode)
+                else -> accountLabel(account.state, account.upstreamCode, account.errorReason)
             }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (account.state == "restoring-session" || account.loginPending) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
             NativeTextButton(onClick = { model.navigate(NativeRoute("account", providerId = route.providerId, profileId = route.profileId)) }) { Text(stringResource(R.string.native_account_settings)) }
